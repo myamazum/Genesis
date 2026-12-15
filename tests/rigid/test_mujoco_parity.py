@@ -1,3 +1,5 @@
+from pathlib import Path
+
 import mujoco
 import numpy as np
 import pytest
@@ -5,7 +7,7 @@ import torch
 
 import genesis as gs
 import genesis.utils.geom as gu
-from genesis.utils.misc import tensor_to_array
+from genesis.utils.misc import get_assets_dir, tensor_to_array
 
 from ..utils.assertions import assert_allclose, assert_equal
 from ..utils.mujoco_parity import (
@@ -16,6 +18,49 @@ from ..utils.mujoco_parity import (
     set_paired_inertial_properties,
     simulate_and_check_mujoco_consistency,
 )
+
+
+@pytest.mark.required
+def test_anymal_c_mjcf_parameters():
+    asset_path = "xml/anybotics_anymal_c/anymal_c.xml"
+    reference = mujoco.MjModel.from_xml_path(str(Path(get_assets_dir()) / asset_path))
+
+    scene = gs.Scene()
+    robot = scene.add_entity(
+        gs.morphs.MJCF(
+            file=asset_path,
+            default_armature=None,
+        ),
+    )
+    scene.build()
+
+    assert robot.n_qs == reference.nq == 19
+    assert robot.n_dofs == reference.nv == 18
+    assert reference.nu == 12
+    body_ids = np.arange(1, reference.nbody)
+    link_indices = [robot.get_link(reference.body(i).name).idx_local for i in body_ids]
+    assert_allclose(robot.get_mass(), reference.body_mass.sum(), tol=1e-5)
+    assert_allclose(robot.get_links_mass(link_indices), reference.body_mass[body_ids], tol=1e-5)
+    assert_allclose(robot.get_links_COM(link_indices), reference.body_ipos[body_ids], tol=1e-5)
+    inertia = tensor_to_array(robot.get_links_inertia(link_indices))
+    assert_allclose(np.linalg.eigvalsh(inertia), np.sort(reference.body_inertia[body_ids], axis=-1), tol=1e-5)
+
+    joint_ids = reference.actuator_trnid[:, 0]
+    dof_ids = reference.jnt_dofadr[joint_ids]
+    motor_indices = [robot.get_joint(reference.joint(i).name).dofs_idx_local[0] for i in joint_ids]
+    assert len(set(motor_indices)) == reference.nu
+    lower, upper = robot.get_dofs_limit(motor_indices)
+    assert_allclose(lower, reference.jnt_range[joint_ids, 0], tol=1e-5)
+    assert_allclose(upper, reference.jnt_range[joint_ids, 1], tol=1e-5)
+    lower, upper = robot.get_dofs_force_range(motor_indices)
+    assert_allclose(lower, reference.actuator_forcerange[:, 0], tol=1e-5)
+    assert_allclose(upper, reference.actuator_forcerange[:, 1], tol=1e-5)
+    assert_allclose(robot.get_dofs_act_gain(motor_indices), reference.actuator_gainprm[:, 0], tol=1e-5)
+    assert_allclose(robot.get_dofs_act_bias(motor_indices), reference.actuator_biasprm[:, :3].T, tol=1e-5)
+    assert_allclose(robot.get_dofs_kp(motor_indices), reference.actuator_gainprm[:, 0], tol=1e-5)
+    assert_allclose(robot.get_dofs_damping(motor_indices), reference.dof_damping[dof_ids], tol=1e-5)
+    assert_allclose(robot.get_dofs_frictionloss(motor_indices), reference.dof_frictionloss[dof_ids], tol=1e-5)
+    assert_allclose(robot.get_dofs_armature(motor_indices), reference.dof_armature[dof_ids], tol=1e-5)
 
 
 @pytest.mark.required
@@ -471,3 +516,85 @@ def test_jacobian_compound_joints(gs_sim, mj_sim, tol):
         mujoco.mj_jacBody(mj_sim.model, mj_sim.data, jacp, jacr, end_body_id)
 
         assert_allclose(gs_robot.get_jacobian(end_link), np.concatenate([jacp, jacr]), tol=tol)
+
+
+@pytest.mark.required
+def test_mevius_mjcf_parameters(show_viewer):
+    asset_path = "xml/rt_mevius/mevius.xml"
+    reference = mujoco.MjModel.from_xml_path(f"{gs.utils.misc.get_assets_dir()}/{asset_path}")
+    dt = reference.opt.timestep
+    scene = gs.Scene(
+        sim_options=gs.options.SimOptions(
+            dt=dt,
+        ),
+        rigid_options=gs.options.RigidOptions(
+            integrator=gs.integrator.Euler,
+            friction_cone=gs.friction_cone.elliptic,
+            enable_mujoco_compatibility=True,
+        ),
+        viewer_options=gs.options.ViewerOptions(
+            camera_pos=(1.5, -1.5, 1.1),
+            camera_lookat=(0.0, 0.0, 0.3),
+            camera_fov=40,
+        ),
+        show_viewer=show_viewer,
+    )
+    scene.add_entity(
+        gs.morphs.Plane(),
+    )
+    robot = scene.add_entity(
+        gs.morphs.MJCF(
+            file=asset_path,
+            default_armature=None,
+        ),
+    )
+    scene.build()
+
+    assert robot.n_qs == reference.nq == 19
+    assert robot.n_dofs == reference.nv == 18
+    assert reference.nu == 12
+    body_ids = np.arange(1, reference.nbody)
+    link_indices = [robot.get_link(reference.body(i).name).idx_local for i in body_ids]
+    assert_allclose(robot.get_mass(), reference.body_mass.sum(), tol=1e-5)
+    assert_allclose(robot.get_links_mass(link_indices), reference.body_mass[body_ids], tol=1e-5)
+    assert_allclose(robot.get_links_COM(link_indices), reference.body_ipos[body_ids], tol=1e-5)
+    inertia = tensor_to_array(robot.get_links_inertia(link_indices))
+    assert_allclose(np.linalg.eigvalsh(inertia), np.sort(reference.body_inertia[body_ids], axis=-1), tol=1e-5)
+
+    joint_ids = reference.actuator_trnid[:, 0]
+    dof_ids = reference.jnt_dofadr[joint_ids]
+    joint_names = [reference.joint(i).name for i in joint_ids]
+    motor_indices = [robot.get_joint(name).dofs_idx_local[0] for name in joint_names]
+    assert len(set(motor_indices)) == reference.nu
+    lower, upper = robot.get_dofs_limit(motor_indices)
+    assert_allclose(lower, reference.jnt_range[joint_ids, 0], tol=1e-5)
+    assert_allclose(upper, reference.jnt_range[joint_ids, 1], tol=1e-5)
+    lower, upper = robot.get_dofs_force_range(motor_indices)
+    assert_allclose(lower, reference.jnt_actfrcrange[joint_ids, 0], tol=1e-5)
+    assert_allclose(upper, reference.jnt_actfrcrange[joint_ids, 1], tol=1e-5)
+    assert_allclose(robot.get_dofs_act_gain(motor_indices), reference.actuator_gainprm[:, 0], tol=1e-5)
+    assert_allclose(robot.get_dofs_act_bias(motor_indices), reference.actuator_biasprm[:, :3].T, tol=1e-5)
+    assert_allclose(robot.get_dofs_kp(motor_indices), reference.actuator_gainprm[:, 0], tol=1e-5)
+    assert_allclose(robot.get_dofs_kv(motor_indices), -reference.actuator_biasprm[:, 2], tol=1e-5)
+    assert_allclose(robot.get_dofs_damping(motor_indices), reference.dof_damping[dof_ids], tol=1e-5)
+    assert_allclose(robot.get_dofs_frictionloss(motor_indices), reference.dof_frictionloss[dof_ids], tol=1e-5)
+    assert_allclose(robot.get_dofs_armature(motor_indices), reference.dof_armature[dof_ids], tol=1e-5)
+
+    # Use the upstream default reference posture.
+    height, collar = 0.50, 0.1
+    target = []
+    for name in joint_names:
+        if "collar" in name:
+            target.append(collar if name[1] == "L" else -collar)
+        elif "hip" in name:
+            target.append(0.8 if name[0] == "F" else 1.0)
+        else:
+            target.append(-1.4)
+    robot.set_pos((0.0, 0.0, height))
+    robot.set_dofs_position(target, motor_indices)
+    robot.control_dofs_position(target, motor_indices)
+    for _ in range(round(1 / dt)):
+        scene.step()
+    assert np.all(np.isfinite(tensor_to_array(robot.get_qpos())))
+    assert robot.get_pos()[2] > 0.15
+    assert abs(robot.get_quat()[0]) > 0.9

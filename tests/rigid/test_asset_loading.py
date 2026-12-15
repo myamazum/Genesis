@@ -2,6 +2,7 @@ import math
 import os
 import xml.etree.ElementTree as ET
 
+import mujoco
 import numpy as np
 import pytest
 import torch
@@ -69,6 +70,49 @@ def test_mjcf_parsing_with_include():
     scene.build()
     assert_allclose(robot1.get_qpos(), robot2.get_qpos(), tol=gs.EPS)
     assert_allclose(robot1.get_qpos(), robot3.get_qpos(), tol=gs.EPS)
+
+
+@pytest.mark.required
+def test_mjcf_unitree_b2_parameters():
+    asset_path = "xml/unitree_b2/b2.xml"
+    reference = mujoco.MjModel.from_xml_path(os.path.join(get_assets_dir(), asset_path))
+
+    scene = gs.Scene()
+    robot = scene.add_entity(
+        gs.morphs.MJCF(
+            file=asset_path,
+        ),
+    )
+    scene.build()
+
+    assert robot.n_qs == reference.nq == 19
+    assert robot.n_dofs == reference.nv == 18
+    assert reference.nu == 12
+
+    joint_ids = reference.actuator_trnid[:, 0]
+    joints = [robot.get_joint(reference.joint(i).name) for i in joint_ids]
+    motor_indices = [joint.dofs_idx_local[0] for joint in joints]
+    assert len(set(motor_indices)) == reference.nu
+
+    assert_allclose(robot.get_mass(), reference.body_mass.sum(), tol=1e-5)
+    body_ids = np.arange(1, reference.nbody)
+    link_indices = [robot.get_link(reference.body(i).name).idx_local for i in body_ids]
+    assert_allclose(robot.get_links_mass(link_indices), reference.body_mass[body_ids], tol=1e-5)
+    assert_allclose(robot.get_links_COM(link_indices), reference.body_ipos[body_ids], tol=1e-5)
+    inertia = tensor_to_array(robot.get_links_inertia(link_indices))
+    assert_allclose(np.linalg.eigvalsh(inertia), np.sort(reference.body_inertia[body_ids], axis=-1), tol=1e-5)
+    lower, upper = robot.get_dofs_limit(motor_indices)
+    assert_allclose(lower, reference.jnt_range[joint_ids, 0], tol=1e-5)
+    assert_allclose(upper, reference.jnt_range[joint_ids, 1], tol=1e-5)
+    lower, upper = robot.get_dofs_force_range(motor_indices)
+    assert_allclose(lower, reference.actuator_ctrlrange[:, 0], tol=1e-5)
+    assert_allclose(upper, reference.actuator_ctrlrange[:, 1], tol=1e-5)
+    assert_allclose(
+        robot.get_dofs_damping(motor_indices), reference.dof_damping[reference.jnt_dofadr[joint_ids]], tol=1e-5
+    )
+    assert_allclose(
+        robot.get_dofs_armature(motor_indices), reference.dof_armature[reference.jnt_dofadr[joint_ids]], tol=1e-5
+    )
 
 
 @pytest.mark.required
