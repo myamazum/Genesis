@@ -1,12 +1,22 @@
-import gstaichi as ti
+from typing import TYPE_CHECKING, Annotated, ClassVar
+
+from pydantic import ConfigDict, Field, ValidationInfo, field_validator
+
+import quadrants as qd
+from quadrants.lang._quadrants_callable import QuadrantsCallable
 
 import genesis as gs
+from genesis.constants import STRUCTURE
+from genesis.typing import PositiveFloat, ValidFloat
 
-from ..base import Material
+from ..base import Material, SamplerType
+
+if TYPE_CHECKING:
+    from genesis.engine.entities.mpm_entity import MPMEntity
 
 
-@ti.data_oriented
-class Base(Material):
+@qd.data_oriented
+class Base(Material["MPMEntity"]):
     """
     The base class of MPM materials.
 
@@ -16,112 +26,75 @@ class Base(Material):
 
     Parameters
     ----------
-    E: float, optional
+    E : float, optional
         Young's modulus. Default is 1e6.
-    nu: float, optional
+    nu : float, optional
         Poisson ratio. Default is 0.2.
-    rho: float, optional
-        Density (kg/m^3). Default is 1000.
-    lam: float, optional
-        The first Lame's parameter. Default is None, computed by E and nu.
-    mu: float, optional
-        The second Lame's parameter. Default is None, computed by E and nu.
-    sampler: str, optional
-        Particle sampler ('pbs', 'regular', 'random'). Default is 'pbs'.
+    rho : float, optional
+        Density (kg/m³). Default is 1000.
+    lam : float, optional
+        The first Lame's parameter. Default is None, computed from E and nu.
+    mu : float, optional
+        The second Lame's parameter. Default is None, computed from E and nu.
+    sampler : str, optional
+        Particle sampler. Defaults to 'pbs', which relaxes the particles to a uniform density inside the shape, at the
+        cost of a slower first sampling of each shape, cached afterwards. 'regular' places them on a grid, which leaves
+        the surface stair-stepped. 'random' draws them uniformly, which leaves local density fluctuations.
     """
 
-    def __init__(
-        self,
-        E=1e6,  # Young's modulus
-        nu=0.2,  # Poisson's ratio
-        rho=1000.0,  # density (kg/m^3)
-        lam=None,  # Lame's first parameter
-        mu=None,  # Lame's second parameter
-        sampler="pbs",  # particle sampler
-    ):
-        """
-        lam and mu will be computed based on E and nu if not provided.
-        """
-        super().__init__()
+    # The kernel functions of a material are methods, which pydantic would otherwise take for fields
+    model_config = ConfigDict(ignored_types=(QuadrantsCallable,))
 
-        self._E = E
-        self._nu = nu
-        self._rho = rho
-        self._sampler = sampler
-        self._default_Jp = 1.0
+    structure: ClassVar[STRUCTURE] = STRUCTURE.TEARABLE
 
-        # lame parameters: https://github.com/taichi-dev/taichi_elements/blob/d19678869a28b09a32ef415b162e35dc929b792d/engine/mpm_solver.py#L203
-        if mu is None:
-            self._mu = E / (2.0 * (1.0 + nu))
-        else:
-            self._mu = mu
+    # The plastic volume ratio of a particle at rest
+    _default_Jp: ClassVar[float] = 1.0
 
-        if lam is None:
-            self._lam = E * nu / ((1.0 + nu) * (1.0 - 2.0 * nu))
-        else:
-            self._lam = lam
+    E: PositiveFloat = 1e6
+    nu: Annotated[ValidFloat, Field(gt=-1.0, lt=0.5)] = 0.2
+    rho: PositiveFloat = 1000.0
+    lam: ValidFloat | None = None
+    mu: ValidFloat | None = None
+    sampler: SamplerType = "pbs"
 
-        # will be set when added to solver
-        self._idx = None
-
+    # The Lame parameters left out derive from 'E' and 'nu', validated before them as they are declared first. Either
+    # missing from 'info.data' failed its own validation, which pydantic reports.
+    @field_validator("mu")
     @classmethod
-    def _repr_type(cls):
-        return f"<gs.materials.MPM.{cls.__name__}>"
+    def _resolve_mu(cls, mu: float | None, info: ValidationInfo) -> float | None:
+        if mu is None and info.data.keys() >= {"E", "nu"}:
+            mu = info.data["E"] / (2.0 * (1.0 + info.data["nu"]))
+        return mu
 
-    @ti.func
-    def update_F_S_Jp(self, J, F_tmp, U, S, V, Jp):
+    @field_validator("lam")
+    @classmethod
+    def _resolve_lam(cls, lam: float | None, info: ValidationInfo) -> float | None:
+        if lam is None and info.data.keys() >= {"E", "nu"}:
+            E, nu = info.data["E"], info.data["nu"]
+            lam = E * nu / ((1.0 + nu) * (1.0 - 2.0 * nu))
+        return lam
+
+    @property
+    def needs_svd(self) -> bool:
+        """Whether the material reads the singular value decomposition of the deformation gradient."""
+        return True
+
+    @qd.func
+    def update_F_S_Jp(self, J, F_tmp, U, S, V, Jp, eps):
+        """Return the deformation gradient, its singular values and the plastic volume ratio once plasticity applies.
+
+        `F_tmp` is the deformation gradient of the substep, `U`, `S` and `V` its singular value decomposition, `J` its
+        determinant, `Jp` the plastic volume ratio of the particle and `eps` the tolerance of the norms.
+        """
         raise NotImplementedError
 
-    @ti.func
+    @qd.func
     def update_stress(self, U, S, V, F_tmp, F_new, J, Jp, actu, m_dir):
-        # NOTE: class member function inheritance will still introduce redundant computation graph in taichi
-        stress = 2 * self._mu * (F_new - U @ V.transpose()) @ F_new.transpose() + ti.Matrix.identity(
-            gs.ti_float, 3
-        ) * self._lam * J * (J - 1)
+        """Return the Kirchhoff stress of a particle of deformation gradient `F_new` (see 'update_F_S_Jp').
 
+        `actu` is the actuation of the particle and `m_dir` the direction of its muscle fibers.
+        """
+        stress = 2 * self.mu * (F_new - U @ V.transpose()) @ F_new.transpose() + qd.Matrix.identity(
+            gs.qd_float, 3
+        ) * self.lam * J * (J - 1)
         return stress
-
-    def __eq__(self, other):
-        if self.__class__ is other.__class__:
-            keys = self.__dict__.keys()
-            for key in keys:
-                # these keys are not relevant to material models
-                if key not in ["_id", "_idx", "_sampler"] and key.startswith("_"):
-                    if self.__dict__[key] != other.__dict__[key]:
-                        return False
-            return True
-        return False
-
-    @property
-    def idx(self):
-        return self._idx
-
-    @property
-    def E(self):
-        """Young's modulus."""
-        return self._E
-
-    @property
-    def nu(self):
-        """Poisson ratio."""
-        return self._nu
-
-    @property
-    def mu(self):
-        """The first Lame parameter."""
-        return self._mu
-
-    @property
-    def lam(self):
-        """The second Lame parameter."""
-        return self._lam
-
-    @property
-    def rho(self):
-        """The rest density."""
-        return self._rho
-
-    @property
-    def sampler(self):
-        """Particle sampler ('pbs', 'regular', 'random')"""
-        return self._sampler

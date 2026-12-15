@@ -7,43 +7,38 @@ import genesis as gs
 
 def main():
     parser = argparse.ArgumentParser()
-    parser.add_argument("-v", "--vis", action="store_true", default=False)
+    parser.add_argument("-v", "--vis", action="store_true", help="Show visualization GUI")
     args = parser.parse_args()
 
-    ########################## init ##########################
-    gs.init(backend=gs.gpu)
+    gs.init(backend=gs.cpu)
 
-    ########################## create a scene ##########################
     viewer_options = gs.options.ViewerOptions(
         camera_pos=(0, -3.5, 2.5),
         camera_lookat=(0.0, 0.0, 0.5),
         camera_fov=40,
-        max_FPS=60,
     )
 
     scene = gs.Scene(
-        viewer_options=viewer_options,
         sim_options=gs.options.SimOptions(
             dt=0.01,
         ),
         rigid_options=gs.options.RigidOptions(
             # NOTE: Batching dofs/links info to set different physical attributes across environments (in parallel)
             #       By default, both are False as it's faster and thus only turn this on if necessary
-            batch_dofs_info=True,
-            batch_joints_info=True,
             batch_links_info=True,
+            batch_joints_info=True,
+            batch_dofs_info=True,
         ),
+        viewer_options=viewer_options,
         show_viewer=args.vis,
     )
 
-    ########################## entities ##########################
     plane = scene.add_entity(
         gs.morphs.Plane(),
     )
     franka = scene.add_entity(
         gs.morphs.MJCF(file="xml/franka_emika_panda/panda.xml"),
     )
-    ########################## build ##########################
     scene.build(n_envs=2)  # test with 2 different environments
 
     joints_name = (
@@ -74,7 +69,6 @@ def main():
     )
     links_idx = [franka.get_link(name).idx_local for name in links_name]
 
-    # Optional: set control gains
     franka.set_dofs_kp(
         np.array(
             [
@@ -131,16 +125,6 @@ def main():
         motors_dof_idx,
     )
     print("=== stiffness ===\n", franka.get_dofs_stiffness())
-    franka.set_dofs_invweight(
-        np.array(
-            [
-                [5.5882, 0.9693, 6.8053, 3.9007, 7.8085, 6.6139, 9.4213, 8.6984, 8.6984],
-                [8.6984, 8.6984, 9.4213, 6.6139, 7.8085, 3.9007, 6.8053, 0.9693, 5.5882],
-            ]
-        ),
-        motors_dof_idx,
-    )
-    print("=== invweight ===\n", franka.get_dofs_invweight())
     franka.set_dofs_damping(
         np.array(
             [
@@ -150,14 +134,13 @@ def main():
         ),
         motors_dof_idx,
     )
-    print("=== damping ===\n", franka.get_dofs_damping())
-    links_inertial_mass = np.array(
-        [
-            [0.6298, 4.9707, 0.6469, 3.2286, 3.5879, 1.2259, 1.6666, 0.7355, 0.7300, 0.0150, 0.0150],
-            [0.015, 0.015, 0.73, 0.7355, 1.6666, 1.2259, 3.5879, 3.2286, 0.6469, 4.9707, 0.6298],
-        ]
-    )
-    franka.set_links_inertial_mass(
+    print("=== set mass ===\n", franka.get_dofs_damping())
+    original_mass = franka.get_mass()
+    new_mass = original_mass * 2
+    franka.set_mass(new_mass)
+
+    print("=== invweight ===\n", franka.get_dofs_invweight())
+    franka.set_links_mass(
         np.array(
             [
                 [0.6298, 4.9707, 0.6469, 3.2286, 3.5879, 1.2259, 1.6666, 0.7355, 0.7300, 0.0150, 0.0150],
@@ -166,19 +149,6 @@ def main():
         ),
         links_idx,
     )
-    inv_weight = franka.get_links_invweight().cpu().numpy()
-    linear_inv_weight = np.array(
-        [
-            [0.0, 3.6037e-05, 0.00030664, 0.025365, 0.036351, 0.072328, 0.089559, 0.11661, 0.11288, 3.0179, 3.0179],
-            [3.0179, 3.0179, 0.11288, 0.11661, 0.089559, 0.072328, 0.036351, 0.025365, 0.00030664, 3.6037e-05, 0.0],
-        ]
-    )
-    inv_weight[:, :, 0] = linear_inv_weight  # inv_weight has a linear and angular part
-    franka.set_links_invweight(
-        inv_weight.copy(),  # to make it contiguous
-        links_idx,
-    )
-    print("=== links invweight ===\n", franka.get_links_invweight())
 
     # Hard reset
     for i in range(150):

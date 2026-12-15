@@ -1,20 +1,27 @@
-from abc import ABC, abstractmethod
 import time
+from abc import ABC, abstractmethod
+from typing import TYPE_CHECKING
 
-import gstaichi as ti
 import torch
 import torch.nn.functional as F
 
+import quadrants as qd
+
 import genesis as gs
 import genesis.utils.geom as gu
+from genesis.engine.solvers.rigid.collider.data import ColliderState
+from genesis.engine.solvers.rigid.data import DynInfo, DynState, RigidInfo
+
+if TYPE_CHECKING:
+    from genesis.engine.solvers.rigid.rigid_solver import RigidSolver
 
 
 class PathPlanner(ABC):
     def __init__(self, entity):
         self._entity = entity
-        self._solver = entity._solver
+        self._solver: "RigidSolver" = entity._solver
 
-        self.PENETRATION_EPS = 1e-5 if gs.ti_float == ti.f32 else 0.0
+        self.PENETRATION_EPS = 1e-5 if gs.qd_float == qd.f32 else 0.0
 
         for joint in entity.joints:
             if joint.type == gs.JOINT_TYPE.FREE:
@@ -23,11 +30,7 @@ class PathPlanner(ABC):
                 gs.raise_exception("planning for the gs.JOINT_TYPE.SPHERICAL is not supported (yet)")
 
     @abstractmethod
-    def plan(
-        self,
-        qpos_goal,
-        qpos_start=None,
-    ): ...
+    def plan(self, qpos_goal, qpos_start=None): ...
 
     def get_link_pose(self, robot_g_link_idx, obj_g_link_idx, envs_idx):
         """
@@ -78,21 +81,37 @@ class PathPlanner(ABC):
     # ------------------------------------------------------------------------------------
 
     def _sanitize_qposs(self, qpos_goal, qpos_start, envs_idx):
-        qpos_cur = self._entity.get_qpos(envs_idx=envs_idx)
+        qpos_cur = self._entity.get_qpos(envs_idx=envs_idx).clone()
 
-        qpos_goal, _, _ = self._solver._sanitize_1D_io_variables(
-            qpos_goal, None, self._entity.n_qs, envs_idx, idx_name="qpos_idx", skip_allocation=True
-        )
+        assert qpos_goal is not None
+        qpos_goal, *_ = self._solver._sanitize_io_variables(qpos_goal, None, self._entity.n_qs, "qpos_idx", envs_idx)
         if qpos_start is None:
             qpos_start = qpos_cur
-        qpos_start, _, envs_idx = self._solver._sanitize_1D_io_variables(
-            qpos_start, None, self._entity.n_qs, envs_idx, idx_name="qpos_idx", skip_allocation=True
+        qpos_start, _, envs_idx = self._solver._sanitize_io_variables(
+            qpos_start, None, self._entity.n_qs, "qpos_idx", envs_idx
         )
         if self._solver.n_envs == 0:
-            qpos_goal = qpos_goal.unsqueeze(0)
-            qpos_start = qpos_start.unsqueeze(0)
+            qpos_goal = qpos_goal[None]
+            qpos_start = qpos_start[None]
 
         return qpos_cur, qpos_goal, qpos_start, envs_idx
+
+    def _get_dofs_limit(self, qpos_goal, envs_idx):
+        """Limits to sample within, one row per environment being planned for, and which goals they rule out.
+
+        Planning is refused for the joints whose coordinates are not their degrees of freedom, which are the free and
+        the ball joint, so the limits of the degrees of freedom are the limits of the coordinates sampled here.
+        """
+        is_batched = self._solver.options.batch_dofs_info
+        lower, upper = self._entity.get_dofs_limit(envs_idx=envs_idx if is_batched else None)
+        is_goal_out_of_limit = ((qpos_goal < lower) | (qpos_goal > upper)).any(dim=-1)
+        # One row per environment, laid out rather than broadcast: the limits come as a strided view of the pair they
+        # are stored in, and limits shared by every environment come without an environment dimension at all, while a
+        # kernel argument can be neither.
+        shape = (len(envs_idx), self._entity.n_dofs)
+        lower = torch.broadcast_to(lower, shape).contiguous()
+        upper = torch.broadcast_to(upper, shape).contiguous()
+        return lower, upper, is_goal_out_of_limit
 
     def get_exclude_geom_pairs(self, qposs, envs_idx):
         """
@@ -114,7 +133,7 @@ class PathPlanner(ABC):
                 self._entity.set_qpos(qpos, envs_idx=envs_idx, zero_velocity=False)
             else:
                 self._entity.set_qpos(qpos[0], zero_velocity=False)
-            self._solver._kernel_detect_collision()
+            self._solver._detect_collision()
             scene_contact_info = self._entity.get_contacts()
             geom_a = scene_contact_info["geom_a"]
             geom_b = scene_contact_info["geom_b"]
@@ -132,29 +151,30 @@ class PathPlanner(ABC):
             unique_pairs = torch.unique(collision_pairs.cpu(), dim=0).to(device=gs.device)
         return unique_pairs
 
-    @ti.kernel
-    def interpolate_path(
+    @qd.kernel
+    def _kernel_interpolate_path(
         self,
-        path: ti.types.ndarray(),  # [N, B, Dof]
-        sample_ind: ti.types.ndarray(),  # [B, 2]
-        mask: ti.types.ndarray(),  # [B]
-        tensor: ti.types.ndarray(),  # [N, B, Dof]
+        path: qd.types.ndarray(),  # [N, B, Dof]
+        waypoints_idx: qd.types.ndarray(),  # [B, 2]
+        mask: qd.types.ndarray(),  # [B]
+        result_path: qd.types.ndarray(),  # [N, B, Dof]
     ):
-        ti.loop_config(serialize=self._solver._para_level < gs.PARA_LEVEL.ALL)
+        qd.loop_config(serialize=self._solver.sim.para_level < gs.PARA_LEVEL.ALL)
         for i_b in range(path.shape[1]):
             for i_q in range(self._entity.n_qs):
                 for i_s in range(path.shape[0]):
-                    tensor[i_s, i_b, i_q] = path[i_s, i_b, i_q]
-        ti.loop_config(serialize=self._solver._para_level < gs.PARA_LEVEL.ALL)
+                    result_path[i_s, i_b, i_q] = path[i_s, i_b, i_q]
+
+        qd.loop_config(serialize=self._solver.sim.para_level < gs.PARA_LEVEL.ALL)
         for i_b in range(path.shape[1]):
             if mask[i_b]:
-                num_samples = sample_ind[i_b, 1] - sample_ind[i_b, 0]
+                n_samples = waypoints_idx[i_b, 1] - waypoints_idx[i_b, 0]
                 for i_q in range(self._entity.n_qs):
-                    start = path[sample_ind[i_b, 0], i_b, i_q]
-                    end = path[sample_ind[i_b, 1], i_b, i_q]
-                    step = (end - start) / num_samples
-                    for i_s in range(num_samples):
-                        tensor[sample_ind[i_b, 0] + i_s, i_b, i_q] = start + step * i_s
+                    start = path[waypoints_idx[i_b, 0], i_b, i_q]
+                    end = path[waypoints_idx[i_b, 1], i_b, i_q]
+                    step = (end - start) / n_samples
+                    for i_s in range(n_samples):
+                        result_path[waypoints_idx[i_b, 0] + i_s, i_b, i_q] = start + step * i_s
 
     def check_collision(
         self,
@@ -179,61 +199,60 @@ class PathPlanner(ABC):
 
             if is_plan_with_obj:
                 self.update_object(ee_link_idx, obj_link_idx, _pos, _quat, envs_idx)
-            self._solver._kernel_detect_collision()
+            self._solver._detect_collision()
             self._kernel_check_collision(
-                ignore_geom_pairs,
                 envs_idx,
-                is_plan_with_obj=is_plan_with_obj,
-                obj_geom_start=obj_geom_start,
-                obj_geom_end=obj_geom_end,
-                out=out,
+                obj_geom_start,
+                obj_geom_end,
+                ignore_geom_pairs,
+                out,
+                self._solver.collider.collider_state,
+                is_plan_with_obj,
             )
         return out
 
-    @ti.kernel
+    @qd.kernel
     def _kernel_check_collision(
         self,
-        ignore_geom_pairs: ti.types.ndarray(),
-        envs_idx: ti.types.ndarray(),
-        is_plan_with_obj: ti.i32,
-        obj_geom_start: ti.i32,
-        obj_geom_end: ti.i32,
-        out: ti.types.ndarray(),
+        envs_idx: qd.types.ndarray(),
+        obj_geom_start: qd.i32,
+        obj_geom_end: qd.i32,
+        ignore_geom_pairs: qd.types.ndarray(),
+        collision_mask: qd.types.ndarray(),
+        collider_state: ColliderState,
+        is_plan_with_obj: qd.i32,
     ):
         for i_b_ in range(envs_idx.shape[0]):
             i_b = envs_idx[i_b_]
 
-            collision_detected = self._func_check_collision(
-                ignore_geom_pairs,
-                i_b,
-                is_plan_with_obj=is_plan_with_obj,
-                obj_geom_start=obj_geom_start,
-                obj_geom_end=obj_geom_end,
+            is_collision_detected = self._func_has_collision(
+                i_b, obj_geom_start, obj_geom_end, ignore_geom_pairs, collider_state, is_plan_with_obj
             )
-            out[i_b] = out[i_b] or ti.cast(collision_detected, gs.ti_bool)
+            collision_mask[i_b_] = collision_mask[i_b_] or qd.cast(is_collision_detected, gs.qd_bool)
 
-    @ti.func
-    def _func_check_collision(
+    @qd.func
+    def _func_has_collision(
         self,
-        ignore_geom_pairs: ti.types.ndarray(),
-        i_b: ti.i32,
-        is_plan_with_obj: ti.i32 = False,
-        obj_geom_start: ti.i32 = -1,
-        obj_geom_end: ti.i32 = -1,
-    ) -> ti.i32:
-        is_collision_detected = ti.cast(False, gs.ti_int)
-        for i_c in range(self._solver.collider._collider_state.n_contacts[i_b]):
+        i_b: qd.i32,
+        obj_geom_start: qd.i32,
+        obj_geom_end: qd.i32,
+        ignore_geom_pairs: qd.types.ndarray(),
+        collider_state: ColliderState,
+        is_plan_with_obj: qd.i32,
+    ) -> qd.i32:
+        is_collision_detected = qd.cast(False, gs.qd_int)
+        for i_c in range(collider_state.n_contacts[i_b]):
             if not is_collision_detected:
-                i_ga = self._solver.collider._collider_state.contact_data.geom_a[i_c, i_b]
-                i_gb = self._solver.collider._collider_state.contact_data.geom_b[i_c, i_b]
+                i_ga = collider_state.contact_data.geom_a_idx[i_c, i_b]
+                i_gb = collider_state.contact_data.geom_b_idx[i_c, i_b]
 
                 is_ignored = False
-                if self._solver.collider._collider_state.contact_data.penetration[i_c, i_b] < self.PENETRATION_EPS:
+                if collider_state.contact_data.penetration[i_c, i_b] < self.PENETRATION_EPS:
                     is_ignored = True
-                for i_p in range(ignore_geom_pairs.shape[0]):
+                for i_pair in range(ignore_geom_pairs.shape[0]):
                     if not is_ignored:
-                        if (ignore_geom_pairs[i_p, 0] == i_ga and ignore_geom_pairs[i_p, 1] == i_gb) or (
-                            ignore_geom_pairs[i_p, 0] == i_gb and ignore_geom_pairs[i_p, 1] == i_ga
+                        if (ignore_geom_pairs[i_pair, 0] == i_ga and ignore_geom_pairs[i_pair, 1] == i_gb) or (
+                            ignore_geom_pairs[i_pair, 0] == i_gb and ignore_geom_pairs[i_pair, 1] == i_ga
                         ):
                             is_ignored = True
                 if not is_ignored:
@@ -269,11 +288,16 @@ class PathPlanner(ABC):
         iterations: int
             the number of refine iterations
         """
+        # Need at least 3 waypoints to shortcut (multinomial samples 2 indices,
+        # and the shortcut only applies when their gap > 1).
+        if path.shape[0] < 3:
+            return path
+
         for i in range(iterations):
             ind = torch.multinomial(path_mask.T, 2).sort().values.to(gs.tc_int)  # B, 2
             ind_mask = (ind[:, 1] - ind[:, 0]) > 1
             result_path = torch.empty_like(path)
-            self.interpolate_path(path.contiguous(), ind, ind_mask, result_path)
+            self._kernel_interpolate_path(path.contiguous(), ind, ind_mask, result_path)
             collision_mask = self.check_collision(
                 result_path,
                 ignore_geom_pairs,
@@ -286,66 +310,86 @@ class PathPlanner(ABC):
                 _pos=_pos,
                 _quat=_quat,
             )  # B
-            path[:, ~collision_mask] = result_path[:, ~collision_mask]
+            # Compared against zero rather than negated: the mask is integer-typed on the backends without a boolean
+            # one, where a bitwise negation would turn it into an index instead of the selection it reads as.
+            is_shortcut_free = collision_mask == 0
+            path[:, is_shortcut_free] = result_path[:, is_shortcut_free]
         return path
 
 
-@ti.data_oriented
+@qd.data_oriented
 class RRT(PathPlanner):
+    def __init__(self, entity):
+        super().__init__(entity)
+        self._is_rrt_init = False
+
     def _init_rrt_fields(self, goal_bias=0.05, max_nodes=2000, pos_tol=5e-3, max_step_size=0.1):
-        self._is_rrt_init = getattr(self, "_is_rrt_init", False)
         if not self._is_rrt_init:
             self._rrt_goal_bias = goal_bias
             self._rrt_max_nodes = max_nodes
             self._rrt_pos_tol = pos_tol
             self._rrt_max_step_size = max_step_size
-            self._rrt_start_configuration = ti.field(
-                dtype=gs.ti_float, shape=self._solver._batch_shape(self._entity.n_qs)
+            self._rrt_start_configuration = qd.field(dtype=gs.qd_float, shape=(self._entity.n_qs, self._solver.n_envs_))
+            self._rrt_goal_configuration = qd.field(dtype=gs.qd_float, shape=(self._entity.n_qs, self._solver.n_envs_))
+            self.struct_rrt_node_info = qd.types.struct(
+                configuration=qd.types.vector(self._entity.n_qs, gs.qd_float), parent_idx=gs.qd_int
             )
-            self._rrt_goal_configuration = ti.field(
-                dtype=gs.ti_float, shape=self._solver._batch_shape(self._entity.n_qs)
-            )
-            self.struct_rrt_node_info = ti.types.struct(
-                configuration=ti.types.vector(self._entity.n_qs, gs.ti_float),
-                parent_idx=gs.ti_int,
-            )
-            self._rrt_node_info = self.struct_rrt_node_info.field(shape=self._solver._batch_shape(self._rrt_max_nodes))
-            self._rrt_tree_size = ti.field(dtype=gs.ti_int, shape=self._solver._batch_shape())
-            self._rrt_is_active = ti.field(dtype=gs.ti_bool, shape=self._solver._batch_shape())
-            self._rrt_goal_reached_node_idx = ti.field(dtype=gs.ti_int, shape=self._solver._batch_shape())
+            # FIXME: AOS, which does not match other Genesis structs. Old, untested code. We prefer not to touch for now.
+            self._rrt_node_info = self.struct_rrt_node_info.field(shape=(self._rrt_max_nodes, self._solver.n_envs_))
+            self._rrt_n_nodes = qd.field(dtype=gs.qd_int, shape=(self._solver.n_envs_,))
+            self._rrt_is_active = qd.field(dtype=gs.qd_bool, shape=(self._solver.n_envs_,))
+            self._rrt_goal_reached_node_idx = qd.field(dtype=gs.qd_int, shape=(self._solver.n_envs_,))
             self._is_rrt_init = True
 
-    def _reset_rrt_fields(self):
-        self._rrt_start_configuration.fill(0.0)
-        self._rrt_goal_configuration.fill(0.0)
-        self._rrt_node_info.parent_idx.fill(-1)
-        self._rrt_node_info.configuration.fill(0.0)
-        self._rrt_tree_size.fill(0)
-        self._rrt_is_active.fill(False)
-        self._rrt_goal_reached_node_idx.fill(-1)
+    @qd.kernel
+    def _kernel_reset_rrt_fields(self):
+        for i_n, i_b in qd.ndrange(self._rrt_max_nodes, self._solver.n_envs_):
+            self._rrt_node_info[i_n, i_b].parent_idx = -1
+            for i_q in range(self._entity.n_qs):
+                self._rrt_node_info[i_n, i_b].configuration[i_q] = 0.0
+        for i_b in range(self._solver.n_envs_):
+            for i_q in range(self._entity.n_qs):
+                self._rrt_start_configuration[i_q, i_b] = 0.0
+                self._rrt_goal_configuration[i_q, i_b] = 0.0
+            self._rrt_n_nodes[i_b] = 0
+            self._rrt_is_active[i_b] = False
+            self._rrt_goal_reached_node_idx[i_b] = -1
 
-    @ti.kernel
+    @qd.kernel
     def _kernel_rrt_init(
-        self, qpos_start: ti.types.ndarray(), qpos_goal: ti.types.ndarray(), envs_idx: ti.types.ndarray()
+        self,
+        qpos_start: qd.types.ndarray(),
+        envs_idx: qd.types.ndarray(),
+        qpos_goal: qd.types.ndarray(),
+        q_limit_lower: qd.types.ndarray(),
+        q_limit_upper: qd.types.ndarray(),
     ):
-        ti.loop_config(serialize=self._solver._para_level < gs.PARA_LEVEL.ALL)
+        qd.loop_config(serialize=self._solver.sim.para_level < gs.PARA_LEVEL.ALL)
         for i_b_ in range(envs_idx.shape[0]):
             i_b = envs_idx[i_b_]
+            # Every sample lies within the limits, so a goal outside them cannot be reached. Such an environment
+            # is left out of the search, and the plan reports it through the valid mask it returns.
+            is_goal_within_limit = True
             for i_q in range(self._entity.n_qs):
                 # save original qpos
                 self._rrt_start_configuration[i_q, i_b] = qpos_start[i_b_, i_q]
                 self._rrt_goal_configuration[i_q, i_b] = qpos_goal[i_b_, i_q]
                 self._rrt_node_info[0, i_b].configuration[i_q] = qpos_start[i_b_, i_q]
+                if qpos_goal[i_b_, i_q] < q_limit_lower[i_b_, i_q] or qpos_goal[i_b_, i_q] > q_limit_upper[i_b_, i_q]:
+                    is_goal_within_limit = False
             self._rrt_node_info[0, i_b].parent_idx = 0
-            self._rrt_tree_size[i_b] = 1
-            self._rrt_is_active[i_b] = True
+            self._rrt_n_nodes[i_b] = 1
+            self._rrt_is_active[i_b] = is_goal_within_limit
 
-    @ti.kernel
+    @qd.kernel
     def _kernel_rrt_step1(
         self,
-        q_limit_lower: ti.types.ndarray(),
-        q_limit_upper: ti.types.ndarray(),
-        envs_idx: ti.types.ndarray(),
+        envs_idx: qd.types.ndarray(),
+        q_limit_lower: qd.types.ndarray(),
+        q_limit_upper: qd.types.ndarray(),
+        dyn_state: DynState,
+        dyn_info: DynInfo,
+        rigid_info: RigidInfo,
     ):
         """
         Step 1 includes:
@@ -359,77 +403,81 @@ class RRT(PathPlanner):
             i_b = envs_idx[i_b_]
 
             if self._rrt_is_active[i_b]:
-                random_sample = ti.Vector(
+                random_sample = qd.Vector(
                     [
-                        q_limit_lower[i_q] + ti.random(dtype=gs.ti_float) * (q_limit_upper[i_q] - q_limit_lower[i_q])
+                        q_limit_lower[i_b_, i_q]
+                        + qd.random(dtype=gs.qd_float) * (q_limit_upper[i_b_, i_q] - q_limit_lower[i_b_, i_q])
                         for i_q in range(self._entity.n_qs)
                     ]
                 )
-                if ti.random() < self._rrt_goal_bias:
-                    random_sample = ti.Vector(
+                if qd.random() < self._rrt_goal_bias:
+                    random_sample = qd.Vector(
                         [self._rrt_goal_configuration[i_q, i_b] for i_q in range(self._entity.n_qs)]
                     )
 
                 # find nearest neighbor
-                nearest_neighbor_idx = -1
-                nearest_neighbor_dist = gs.ti_float(1e30)
-                for i_n in range(self._rrt_tree_size[i_b]):
-                    dist = (self._rrt_node_info.configuration[i_n, i_b] - random_sample).norm_sqr()
-                    if dist < nearest_neighbor_dist:
-                        nearest_neighbor_dist = dist
-                        nearest_neighbor_idx = i_n
+                i_n_nearest = -1
+                nearest_neighbor_dist_sq = gs.qd_float(1e30)
+                for i_n in range(self._rrt_n_nodes[i_b]):
+                    dist_sq = (self._rrt_node_info.configuration[i_n, i_b] - random_sample).norm_sqr()
+                    if dist_sq < nearest_neighbor_dist_sq:
+                        nearest_neighbor_dist_sq = dist_sq
+                        i_n_nearest = i_n
 
                 # steer from nearest neighbor to random sample
-                nearest_config = self._rrt_node_info.configuration[nearest_neighbor_idx, i_b]
-                direction = random_sample - nearest_config
-                steer_result = ti.Vector.zero(gs.ti_float, self._entity.n_qs)
+                nearest_configuration = self._rrt_node_info.configuration[i_n_nearest, i_b]
+                direction = random_sample - nearest_configuration
+                steer_result = qd.Vector.zero(gs.qd_float, self._entity.n_qs)
                 for i_q in range(self._entity.n_qs):
                     # If the step size exceeds max_step_size, clip it
-                    if ti.abs(direction[i_q]) > self._rrt_max_step_size:
+                    if qd.abs(direction[i_q]) > self._rrt_max_step_size:
                         direction[i_q] = (-1.0 if direction[i_q] < 0.0 else 1.0) * self._rrt_max_step_size
-                    steer_result[i_q] = nearest_config[i_q] + direction[i_q]
+                    steer_result[i_q] = nearest_configuration[i_q] + direction[i_q]
 
-                if self._rrt_tree_size[i_b] < self._rrt_max_nodes - 1:
+                if self._rrt_n_nodes[i_b] < self._rrt_max_nodes - 1:
                     # add new node
-                    self._rrt_node_info[self._rrt_tree_size[i_b], i_b].configuration = steer_result
-                    self._rrt_node_info[self._rrt_tree_size[i_b], i_b].parent_idx = nearest_neighbor_idx
-                    self._rrt_tree_size[i_b] += 1
+                    self._rrt_node_info[self._rrt_n_nodes[i_b], i_b].configuration = steer_result
+                    self._rrt_node_info[self._rrt_n_nodes[i_b], i_b].parent_idx = i_n_nearest
+                    self._rrt_n_nodes[i_b] += 1
 
                     # set the steer result and collision check for i_b
                     for i_q in range(self._entity.n_qs):
                         self._solver.qpos[i_q + self._entity._q_start, i_b] = steer_result[i_q]
-                    gs.engine.solvers.rigid.rigid_solver_decomp.func_forward_kinematics_entity(
-                        self._entity._idx_in_solver,
+                    i_l_base = dyn_info.entities.link_start[self._entity._idx_in_solver]
+                    I_l_base = [i_l_base, i_b] if qd.static(self._solver.rigid_config.batch_links_info) else i_l_base
+                    i_rl = dyn_info.links.root_idx[I_l_base]
+                    gs.engine.solvers.rigid.abd.forward_kinematics.func_forward_kinematics_root(
+                        i_rl,
                         i_b,
-                        self._solver.links_state,
-                        self._solver.links_info,
-                        self._solver.joints_state,
-                        self._solver.joints_info,
-                        self._solver.dofs_state,
-                        self._solver.dofs_info,
-                        self._solver.entities_info,
-                        self._solver._rigid_global_info,
-                        self._solver._static_rigid_sim_config,
+                        rigid_info.qpos,
+                        dyn_state,
+                        dyn_info,
+                        rigid_info,
+                        self._solver.rigid_config,
+                        is_backward=False,
                     )
-                    gs.engine.solvers.rigid.rigid_solver_decomp.func_update_geoms(
-                        i_b,
-                        self._solver.entities_info,
-                        self._solver.geoms_info,
-                        self._solver.geoms_state,
-                        self._solver.links_state,
-                        self._solver._rigid_global_info,
-                        self._solver._static_rigid_sim_config,
-                    )
+                    for i_r in range(rigid_info.roots_link_idx.shape[0]):
+                        i_rl = rigid_info.roots_link_idx[i_r]
+                        gs.engine.solvers.rigid.abd.forward_kinematics.func_update_geoms_root(
+                            i_rl,
+                            i_b,
+                            dyn_state,
+                            dyn_info,
+                            rigid_info,
+                            self._solver.rigid_config,
+                            force_update_all_geoms=False,
+                        )
 
-    @ti.kernel
+    @qd.kernel
     def _kernel_rrt_step2(
         self,
-        ignore_geom_pairs: ti.types.ndarray(),
-        ignore_collision: ti.i32,
-        envs_idx: ti.types.ndarray(),
-        is_plan_with_obj: ti.i32,
-        obj_geom_start: ti.i32,
-        obj_geom_end: ti.i32,
+        envs_idx: qd.types.ndarray(),
+        obj_geom_start: qd.i32,
+        obj_geom_end: qd.i32,
+        ignore_geom_pairs: qd.types.ndarray(),
+        collider_state: ColliderState,
+        ignore_collision: qd.i32,
+        is_plan_with_obj: qd.i32,
     ):
         """
         Step 2 includes:
@@ -441,21 +489,21 @@ class RRT(PathPlanner):
             i_b = envs_idx[i_b_]
 
             if self._rrt_is_active[i_b]:
-                is_collision_detected = ti.cast(False, gs.ti_int)
+                is_collision_detected = qd.cast(False, gs.qd_int)
                 if not ignore_collision:
-                    is_collision_detected = self._func_check_collision(
-                        ignore_geom_pairs, i_b, is_plan_with_obj, obj_geom_start, obj_geom_end
+                    is_collision_detected = self._func_has_collision(
+                        i_b, obj_geom_start, obj_geom_end, ignore_geom_pairs, collider_state, is_plan_with_obj
                     )
                 if is_collision_detected:
-                    self._rrt_tree_size[i_b] -= 1
-                    self._rrt_node_info[self._rrt_tree_size[i_b], i_b].configuration = 0.0
-                    self._rrt_node_info[self._rrt_tree_size[i_b], i_b].parent_idx = -1
+                    self._rrt_n_nodes[i_b] -= 1
+                    self._rrt_node_info[self._rrt_n_nodes[i_b], i_b].configuration = 0.0
+                    self._rrt_node_info[self._rrt_n_nodes[i_b], i_b].parent_idx = -1
                 else:
                     # check the obtained steer result is within goal configuration only if no collision
                     is_goal = True
                     for i_q in range(self._entity.n_qs):
                         if (
-                            ti.abs(
+                            qd.abs(
                                 self._solver.qpos[i_q + self._entity._q_start, i_b]
                                 - self._rrt_goal_configuration[i_q, i_b]
                             )
@@ -464,7 +512,7 @@ class RRT(PathPlanner):
                             is_goal = False
                             break
                     if is_goal:
-                        self._rrt_goal_reached_node_idx[i_b] = self._rrt_tree_size[i_b] - 1
+                        self._rrt_goal_reached_node_idx[i_b] = self._rrt_n_nodes[i_b] - 1
                         self._rrt_is_active[i_b] = False
 
     def plan(
@@ -484,8 +532,15 @@ class RRT(PathPlanner):
         assert self._solver.n_envs > 0 or envs_idx is None
 
         qpos_cur, qpos_goal, qpos_start, envs_idx = self._sanitize_qposs(qpos_goal, qpos_start, envs_idx)
-        envs_idx_local = torch.arange(len(envs_idx), device=gs.device)
         ignore_geom_pairs = self.get_exclude_geom_pairs((qpos_goal, qpos_start), envs_idx)
+        q_limit_lower, q_limit_upper, is_goal_out_of_limit = self._get_dofs_limit(qpos_goal, envs_idx)
+        if is_goal_out_of_limit.all():
+            # No sample leaves the limits, so no tree would reach any of these goals. Growing one, and retrying
+            # afterwards, would give the same answer at the price of the whole search.
+            gs.logger.debug("Every goal lies outside the joint limits, so there is nothing to plan.")
+            self._entity.set_qpos(qpos_cur, envs_idx=envs_idx if self._solver.n_envs else None, zero_velocity=False)
+            sol = torch.zeros((num_waypoints, len(envs_idx), self._entity.n_qs), dtype=gs.tc_float, device=gs.device)
+            return sol, is_goal_out_of_limit
 
         is_plan_with_obj = False
         _pos, _quat = None, None
@@ -498,41 +553,45 @@ class RRT(PathPlanner):
             _pos, _quat = self.get_link_pose(ee_link_idx, obj_link_idx, envs_idx)
 
         self._init_rrt_fields(max_nodes=max_nodes, max_step_size=resolution)
-        self._reset_rrt_fields()
-        self._kernel_rrt_init(qpos_start, qpos_goal, envs_idx)
+        self._kernel_reset_rrt_fields()
+        self._kernel_rrt_init(qpos_start, envs_idx, qpos_goal, q_limit_lower, q_limit_upper)
 
         gs.logger.debug("Start RRT planning...")
         time_start = time.time()
         for i_n in range(self._rrt_max_nodes):
             if self._rrt_is_active.to_torch().any():
                 self._kernel_rrt_step1(
-                    q_limit_lower=self._entity.q_limit[0],
-                    q_limit_upper=self._entity.q_limit[1],
-                    envs_idx=envs_idx,
+                    envs_idx,
+                    q_limit_lower,
+                    q_limit_upper,
+                    self._solver.dyn_state,
+                    self._solver.dyn_info,
+                    self._solver.rigid_info,
                 )
                 if is_plan_with_obj:
                     self.update_object(ee_link_idx, obj_link_idx, _pos, _quat, envs_idx)
-                self._solver._kernel_detect_collision()
+                self._solver._detect_collision()
                 self._kernel_rrt_step2(
-                    ignore_geom_pairs=ignore_geom_pairs,
-                    ignore_collision=ignore_collision,
-                    envs_idx=envs_idx,
-                    is_plan_with_obj=is_plan_with_obj,
-                    obj_geom_start=obj_geom_start,
-                    obj_geom_end=obj_geom_end,
+                    envs_idx,
+                    obj_geom_start,
+                    obj_geom_end,
+                    ignore_geom_pairs,
+                    self._solver.collider.collider_state,
+                    ignore_collision,
+                    is_plan_with_obj,
                 )
             else:
                 break
             if timeout is not None:
                 if time.time() - time_start > timeout:
-                    gs.logger.info(f"RRT planning timeout.")
+                    gs.logger.info("RRT planning timeout.")
                     break
 
         gs.logger.debug(f"RRT planning time: {time.time() - time_start}")
 
-        is_invalid = self._rrt_is_active.to_torch(device=gs.device).bool()
-        ts = self._rrt_tree_size.to_torch(device=gs.device)
-        g_n = self._rrt_goal_reached_node_idx.to_torch(device=gs.device)  # B
+        is_invalid = self._rrt_is_active.to_torch(device=gs.device).bool()[envs_idx] | is_goal_out_of_limit
+        ts = self._rrt_n_nodes.to_torch(device=gs.device)
+        g_n = self._rrt_goal_reached_node_idx.to_torch(device=gs.device)[envs_idx]  # B
 
         node_info = self._rrt_node_info.to_torch(device=gs.device)
         parents_idx = node_info["parent_idx"]
@@ -540,18 +599,15 @@ class RRT(PathPlanner):
 
         res = [g_n]
         for _ in range(ts.max()):
-            g_n = parents_idx[g_n, envs_idx_local]
+            g_n = parents_idx[g_n, envs_idx]
             res.append(g_n)
             if (g_n == 0).all():
                 break
         res_idx = torch.stack(res[::-1], dim=0)
-        sol = configurations[res_idx, envs_idx_local]  # N, B, DoF
+        sol = configurations[res_idx, envs_idx]  # N, B, DoF
 
         if is_invalid.all():
-            if self._solver.n_envs > 0:
-                self._entity.set_qpos(qpos_cur, envs_idx=envs_idx, zero_velocity=False)
-            else:
-                self._entity.set_qpos(qpos_cur, zero_velocity=False)
+            self._entity.set_qpos(qpos_cur, envs_idx=envs_idx if self._solver.n_envs else None, zero_velocity=False)
             sol = torch.zeros((num_waypoints, len(envs_idx), sol.shape[-1]), dtype=gs.tc_float, device=gs.device)
             return sol, is_invalid
 
@@ -601,10 +657,7 @@ class RRT(PathPlanner):
             else:
                 is_invalid |= self.check_collision(sol, ignore_geom_pairs, envs_idx).bool()
 
-        if self._solver.n_envs > 0:
-            self._entity.set_qpos(qpos_cur, envs_idx=envs_idx, zero_velocity=False)
-        else:
-            self._entity.set_qpos(qpos_cur, zero_velocity=False)
+        self._entity.set_qpos(qpos_cur, envs_idx=envs_idx if self._solver.n_envs else None, zero_velocity=False)
 
         if is_plan_with_obj:
             self.update_object(ee_link_idx, obj_link_idx, _pos, _quat, envs_idx)
@@ -614,67 +667,83 @@ class RRT(PathPlanner):
         return sol, is_invalid
 
 
-@ti.data_oriented
+@qd.data_oriented
 class RRTConnect(PathPlanner):
+    def __init__(self, entity):
+        super().__init__(entity)
+        self._is_rrt_connect_init = False
+
     def _init_rrt_connect_fields(self, goal_bias=0.1, max_nodes=4000, max_step_size=0.05):
-        self._is_rrt_connect_init = getattr(self, "_is_rrt_connect_init", False)
         if not self._is_rrt_connect_init:
             self._rrt_goal_bias = goal_bias
             self._rrt_max_nodes = max_nodes
             self._rrt_max_step_size = max_step_size
-            self._rrt_start_configuration = ti.field(
-                dtype=gs.ti_float, shape=self._solver._batch_shape(self._entity.n_qs)
+            self._rrt_start_configuration = qd.field(dtype=gs.qd_float, shape=(self._entity.n_qs, self._solver.n_envs_))
+            self._rrt_goal_configuration = qd.field(dtype=gs.qd_float, shape=(self._entity.n_qs, self._solver.n_envs_))
+            self.struct_rrt_node_info = qd.types.struct(
+                configuration=qd.types.vector(self._entity.n_qs, gs.qd_float), parent_idx=gs.qd_int, child_idx=gs.qd_int
             )
-            self._rrt_goal_configuration = ti.field(
-                dtype=gs.ti_float, shape=self._solver._batch_shape(self._entity.n_qs)
-            )
-            self.struct_rrt_node_info = ti.types.struct(
-                configuration=ti.types.vector(self._entity.n_qs, gs.ti_float),
-                parent_idx=gs.ti_int,
-                child_idx=gs.ti_int,
-            )
-            self._rrt_node_info = self.struct_rrt_node_info.field(shape=self._solver._batch_shape(self._rrt_max_nodes))
-            self._rrt_tree_size = ti.field(dtype=gs.ti_int, shape=self._solver._batch_shape())
-            self._rrt_is_active = ti.field(dtype=gs.ti_bool, shape=self._solver._batch_shape())
-            self._rrt_goal_reached_node_idx = ti.field(dtype=gs.ti_int, shape=self._solver._batch_shape())
+            # FIXME: AOS, which does not match other Genesis structs. Old, untested code. We prefer not to touch for now.
+            self._rrt_node_info = self.struct_rrt_node_info.field(shape=(self._rrt_max_nodes, self._solver.n_envs_))
+            self._rrt_n_nodes = qd.field(dtype=gs.qd_int, shape=(self._solver.n_envs_,))
+            self._rrt_is_active = qd.field(dtype=gs.qd_bool, shape=(self._solver.n_envs_,))
+            self._rrt_goal_reached_node_idx = qd.field(dtype=gs.qd_int, shape=(self._solver.n_envs_,))
             self._is_rrt_connect_init = True
 
-    def _reset_rrt_connect_fields(self):
-        self._rrt_start_configuration.fill(0.0)
-        self._rrt_goal_configuration.fill(0.0)
-        self._rrt_node_info.parent_idx.fill(-1)
-        self._rrt_node_info.child_idx.fill(-1)
-        self._rrt_node_info.configuration.fill(0.0)
-        self._rrt_tree_size.fill(0)
-        self._rrt_is_active.fill(False)
-        self._rrt_goal_reached_node_idx.fill(-1)
+    @qd.kernel
+    def _kernel_reset_rrt_connect_fields(self):
+        for i_n, i_b in qd.ndrange(self._rrt_max_nodes, self._solver.n_envs_):
+            self._rrt_node_info[i_n, i_b].parent_idx = -1
+            self._rrt_node_info[i_n, i_b].child_idx = -1
+            for i_q in range(self._entity.n_qs):
+                self._rrt_node_info[i_n, i_b].configuration[i_q] = 0.0
+        for i_b in range(self._solver.n_envs_):
+            for i_q in range(self._entity.n_qs):
+                self._rrt_start_configuration[i_q, i_b] = 0.0
+                self._rrt_goal_configuration[i_q, i_b] = 0.0
+            self._rrt_n_nodes[i_b] = 0
+            self._rrt_is_active[i_b] = False
+            self._rrt_goal_reached_node_idx[i_b] = -1
 
-    @ti.kernel
+    @qd.kernel
     def _kernel_rrt_connect_init(
-        self, qpos_start: ti.types.ndarray(), qpos_goal: ti.types.ndarray(), envs_idx: ti.types.ndarray()
+        self,
+        qpos_start: qd.types.ndarray(),
+        envs_idx: qd.types.ndarray(),
+        qpos_goal: qd.types.ndarray(),
+        q_limit_lower: qd.types.ndarray(),
+        q_limit_upper: qd.types.ndarray(),
     ):
         # NOTE: run IK before this
-        ti.loop_config(serialize=self._solver._para_level < gs.PARA_LEVEL.ALL)
+        qd.loop_config(serialize=self._solver.sim.para_level < gs.PARA_LEVEL.ALL)
         for i_b_ in range(envs_idx.shape[0]):
             i_b = envs_idx[i_b_]
+            # See the note in RRT: a goal outside the limits cannot be reached, which the valid mask reports.
+            is_goal_within_limit = True
             for i_q in range(self._entity.n_qs):
                 # save original qpos
                 self._rrt_start_configuration[i_q, i_b] = qpos_start[i_b_, i_q]
                 self._rrt_goal_configuration[i_q, i_b] = qpos_goal[i_b_, i_q]
                 self._rrt_node_info[0, i_b].configuration[i_q] = qpos_start[i_b_, i_q]
                 self._rrt_node_info[1, i_b].configuration[i_q] = qpos_goal[i_b_, i_q]
+                if qpos_goal[i_b_, i_q] < q_limit_lower[i_b_, i_q] or qpos_goal[i_b_, i_q] > q_limit_upper[i_b_, i_q]:
+                    is_goal_within_limit = False
             self._rrt_node_info[0, i_b].parent_idx = 0
             self._rrt_node_info[1, i_b].child_idx = 1
-            self._rrt_tree_size[i_b] = 2
-            self._rrt_is_active[i_b] = True
+            self._rrt_n_nodes[i_b] = 2
+            self._rrt_is_active[i_b] = is_goal_within_limit
 
-    @ti.kernel
+    @qd.kernel
     def _kernel_rrt_connect_step1(
         self,
-        forward_pass: ti.i32,
-        q_limit_lower: ti.types.ndarray(),
-        q_limit_upper: ti.types.ndarray(),
-        envs_idx: ti.types.ndarray(),
+        envs_idx: qd.types.ndarray(),
+        qpos: qd.Tensor,
+        q_limit_lower: qd.types.ndarray(),
+        q_limit_upper: qd.types.ndarray(),
+        dyn_state: DynState,
+        dyn_info: DynInfo,
+        rigid_info: RigidInfo,
+        is_forward_pass: qd.i32,
     ):
         """
         Step 1 includes:
@@ -688,27 +757,28 @@ class RRTConnect(PathPlanner):
             i_b = envs_idx[i_b_]
 
             if self._rrt_is_active[i_b]:
-                random_sample = ti.Vector(
+                random_sample = qd.Vector(
                     [
-                        q_limit_lower[i_q] + ti.random(dtype=gs.ti_float) * (q_limit_upper[i_q] - q_limit_lower[i_q])
+                        q_limit_lower[i_b_, i_q]
+                        + qd.random(dtype=gs.qd_float) * (q_limit_upper[i_b_, i_q] - q_limit_lower[i_b_, i_q])
                         for i_q in range(self._entity.n_qs)
                     ]
                 )
-                if ti.random() < self._rrt_goal_bias:
-                    if forward_pass:
-                        random_sample = ti.Vector(
+                if qd.random() < self._rrt_goal_bias:
+                    if is_forward_pass:
+                        random_sample = qd.Vector(
                             [self._rrt_goal_configuration[i_q, i_b] for i_q in range(self._entity.n_qs)]
                         )
                     else:
-                        random_sample = ti.Vector(
+                        random_sample = qd.Vector(
                             [self._rrt_start_configuration[i_q, i_b] for i_q in range(self._entity.n_qs)]
                         )
 
                 # find nearest neighbor
-                nearest_neighbor_idx = -1
-                nearest_neighbor_dist = gs.ti_float(1e30)
-                for i_n in range(self._rrt_tree_size[i_b]):
-                    if forward_pass:
+                i_n_nearest = -1
+                nearest_neighbor_dist_sq = gs.qd_float(1e30)
+                for i_n in range(self._rrt_n_nodes[i_b]):
+                    if is_forward_pass:
                         # NOTE: in forward pass, we only consider the previous forward pass nodes (which has parent_idx != -1)
                         if self._rrt_node_info[i_n, i_b].parent_idx == -1:
                             continue
@@ -716,66 +786,70 @@ class RRTConnect(PathPlanner):
                         # NOTE: in backward pass, we only consider the previous backward pass nodes (which has child_idx != -1)
                         if self._rrt_node_info[i_n, i_b].child_idx == -1:
                             continue
-                    dist = (self._rrt_node_info.configuration[i_n, i_b] - random_sample).norm_sqr()
-                    if dist < nearest_neighbor_dist:
-                        nearest_neighbor_dist = dist
-                        nearest_neighbor_idx = i_n
+                    dist_sq = (self._rrt_node_info.configuration[i_n, i_b] - random_sample).norm_sqr()
+                    if dist_sq < nearest_neighbor_dist_sq:
+                        nearest_neighbor_dist_sq = dist_sq
+                        i_n_nearest = i_n
 
                 # steer from nearest neighbor to random sample
-                nearest_config = self._rrt_node_info.configuration[nearest_neighbor_idx, i_b]
-                direction = random_sample - nearest_config
-                steer_result = ti.Vector.zero(gs.ti_float, self._entity.n_qs)
+                nearest_configuration = self._rrt_node_info.configuration[i_n_nearest, i_b]
+                direction = random_sample - nearest_configuration
+                steer_result = qd.Vector.zero(gs.qd_float, self._entity.n_qs)
                 for i_q in range(self._entity.n_qs):
                     # If the step size exceeds max_step_size, clip it
-                    if ti.abs(direction[i_q]) > self._rrt_max_step_size:
+                    if qd.abs(direction[i_q]) > self._rrt_max_step_size:
                         direction[i_q] = (-1.0 if direction[i_q] < 0.0 else 1.0) * self._rrt_max_step_size
-                    steer_result[i_q] = nearest_config[i_q] + direction[i_q]
+                    steer_result[i_q] = nearest_configuration[i_q] + direction[i_q]
 
-                if self._rrt_tree_size[i_b] < self._rrt_max_nodes - 1:
+                if self._rrt_n_nodes[i_b] < self._rrt_max_nodes - 1:
                     # add new node
-                    self._rrt_node_info[self._rrt_tree_size[i_b], i_b].configuration = steer_result
-                    if forward_pass:
-                        self._rrt_node_info[self._rrt_tree_size[i_b], i_b].parent_idx = nearest_neighbor_idx
+                    self._rrt_node_info[self._rrt_n_nodes[i_b], i_b].configuration = steer_result
+                    if is_forward_pass:
+                        self._rrt_node_info[self._rrt_n_nodes[i_b], i_b].parent_idx = i_n_nearest
                     else:
-                        self._rrt_node_info[self._rrt_tree_size[i_b], i_b].child_idx = nearest_neighbor_idx
-                    self._rrt_tree_size[i_b] += 1
+                        self._rrt_node_info[self._rrt_n_nodes[i_b], i_b].child_idx = i_n_nearest
+                    self._rrt_n_nodes[i_b] += 1
 
                     # set the steer result and collision check for i_b
                     for i_q in range(self._entity.n_qs):
-                        self._solver.qpos[i_q + self._entity._q_start, i_b] = steer_result[i_q]
-                    gs.engine.solvers.rigid.rigid_solver_decomp.func_forward_kinematics_entity(
-                        self._entity._idx_in_solver,
+                        qpos[i_q + self._entity._q_start, i_b] = steer_result[i_q]
+                    i_l_base = dyn_info.entities.link_start[self._entity._idx_in_solver]
+                    I_l_base = [i_l_base, i_b] if qd.static(self._solver.rigid_config.batch_links_info) else i_l_base
+                    i_rl = dyn_info.links.root_idx[I_l_base]
+                    gs.engine.solvers.rigid.abd.forward_kinematics.func_forward_kinematics_root(
+                        i_rl,
                         i_b,
-                        self._solver.links_state,
-                        self._solver.links_info,
-                        self._solver.joints_state,
-                        self._solver.joints_info,
-                        self._solver.dofs_state,
-                        self._solver.dofs_info,
-                        self._solver.entities_info,
-                        self._solver._rigid_global_info,
-                        self._solver._static_rigid_sim_config,
+                        rigid_info.qpos,
+                        dyn_state,
+                        dyn_info,
+                        rigid_info,
+                        self._solver.rigid_config,
+                        is_backward=False,
                     )
-                    gs.engine.solvers.rigid.rigid_solver_decomp.func_update_geoms(
-                        i_b,
-                        self._solver.entities_info,
-                        self._solver.geoms_info,
-                        self._solver.geoms_state,
-                        self._solver.links_state,
-                        self._solver._rigid_global_info,
-                        self._solver._static_rigid_sim_config,
-                    )
+                    for i_r in range(rigid_info.roots_link_idx.shape[0]):
+                        i_rl = rigid_info.roots_link_idx[i_r]
+                        gs.engine.solvers.rigid.abd.forward_kinematics.func_update_geoms_root(
+                            i_rl,
+                            i_b,
+                            dyn_state,
+                            dyn_info,
+                            rigid_info,
+                            self._solver.rigid_config,
+                            force_update_all_geoms=False,
+                        )
 
-    @ti.kernel
+    @qd.kernel
     def _kernel_rrt_connect_step2(
         self,
-        forward_pass: ti.i32,
-        ignore_geom_pairs: ti.types.ndarray(),
-        ignore_collision: ti.i32,
-        envs_idx: ti.types.ndarray(),
-        is_plan_with_obj: ti.i32,
-        obj_geom_start: ti.i32,
-        obj_geom_end: ti.i32,
+        envs_idx: qd.types.ndarray(),
+        obj_geom_start: qd.i32,
+        obj_geom_end: qd.i32,
+        ignore_geom_pairs: qd.types.ndarray(),
+        collider_state: ColliderState,
+        rigid_info: RigidInfo,
+        is_forward_pass: qd.i32,
+        ignore_collision: qd.i32,
+        is_plan_with_obj: qd.i32,
     ):
         """
         Step 2 includes:
@@ -787,22 +861,22 @@ class RRTConnect(PathPlanner):
             i_b = envs_idx[i_b_]
 
             if self._rrt_is_active[i_b]:
-                is_collision_detected = ti.cast(False, gs.ti_int)
+                is_collision_detected = qd.cast(False, gs.qd_int)
                 if not ignore_collision:
-                    is_collision_detected = self._func_check_collision(
-                        ignore_geom_pairs, i_b, is_plan_with_obj, obj_geom_start, obj_geom_end
+                    is_collision_detected = self._func_has_collision(
+                        i_b, obj_geom_start, obj_geom_end, ignore_geom_pairs, collider_state, is_plan_with_obj
                     )
                 if is_collision_detected:
-                    self._rrt_tree_size[i_b] -= 1
-                    self._rrt_node_info[self._rrt_tree_size[i_b], i_b].configuration = 0.0
-                    if forward_pass:
-                        self._rrt_node_info[self._rrt_tree_size[i_b], i_b].parent_idx = -1
+                    self._rrt_n_nodes[i_b] -= 1
+                    self._rrt_node_info[self._rrt_n_nodes[i_b], i_b].configuration = 0.0
+                    if is_forward_pass:
+                        self._rrt_node_info[self._rrt_n_nodes[i_b], i_b].parent_idx = -1
                     else:
-                        self._rrt_node_info[self._rrt_tree_size[i_b], i_b].child_idx = -1
+                        self._rrt_node_info[self._rrt_n_nodes[i_b], i_b].child_idx = -1
                 else:
                     # check the obtained steer result is within goal configuration only if no collision
-                    for i_n in range(self._rrt_tree_size[i_b]):
-                        if forward_pass:
+                    for i_n in range(self._rrt_n_nodes[i_b]):
+                        if is_forward_pass:
                             if self._rrt_node_info[i_n, i_b].child_idx == -1:
                                 continue
                         else:
@@ -811,8 +885,8 @@ class RRTConnect(PathPlanner):
                         is_connected = True
                         for i_q in range(self._entity.n_qs):
                             if (
-                                ti.abs(
-                                    self._solver.qpos[i_q + self._entity._q_start, i_b]
+                                qd.abs(
+                                    rigid_info.qpos[i_q + self._entity._q_start, i_b]
                                     - self._rrt_node_info.configuration[i_n, i_b][i_q]
                                 )
                                 > self._rrt_max_step_size
@@ -820,11 +894,11 @@ class RRTConnect(PathPlanner):
                                 is_connected = False
                                 break
                         if is_connected:
-                            self._rrt_goal_reached_node_idx[i_b] = self._rrt_tree_size[i_b] - 1
-                            if forward_pass:
-                                self._rrt_node_info[self._rrt_tree_size[i_b] - 1, i_b].child_idx = i_n
+                            self._rrt_goal_reached_node_idx[i_b] = self._rrt_n_nodes[i_b] - 1
+                            if is_forward_pass:
+                                self._rrt_node_info[self._rrt_n_nodes[i_b] - 1, i_b].child_idx = i_n
                             else:
-                                self._rrt_node_info[self._rrt_tree_size[i_b] - 1, i_b].parent_idx = i_n
+                                self._rrt_node_info[self._rrt_n_nodes[i_b] - 1, i_b].parent_idx = i_n
                             self._rrt_is_active[i_b] = False
                             break
 
@@ -845,8 +919,15 @@ class RRTConnect(PathPlanner):
         assert self._solver.n_envs > 0 or envs_idx is None
 
         qpos_cur, qpos_goal, qpos_start, envs_idx = self._sanitize_qposs(qpos_goal, qpos_start, envs_idx)
-        envs_idx_local = torch.arange(len(envs_idx), device=gs.device)
         ignore_geom_pairs = self.get_exclude_geom_pairs([qpos_goal, qpos_start], envs_idx)
+        q_limit_lower, q_limit_upper, is_goal_out_of_limit = self._get_dofs_limit(qpos_goal, envs_idx)
+        if is_goal_out_of_limit.all():
+            # No sample leaves the limits, so no tree would reach any of these goals. Growing one, and retrying
+            # afterwards, would give the same answer at the price of the whole search.
+            gs.logger.debug("Every goal lies outside the joint limits, so there is nothing to plan.")
+            self._entity.set_qpos(qpos_cur, envs_idx=envs_idx if self._solver.n_envs else None, zero_velocity=False)
+            sol = torch.zeros((num_waypoints, len(envs_idx), self._entity.n_qs), dtype=gs.tc_float, device=gs.device)
+            return sol, is_goal_out_of_limit
 
         is_plan_with_obj = False
         _pos, _quat = None, None
@@ -859,30 +940,36 @@ class RRTConnect(PathPlanner):
             _pos, _quat = self.get_link_pose(ee_link_idx, obj_link_idx, envs_idx)
 
         self._init_rrt_connect_fields(max_nodes=max_nodes, max_step_size=resolution)
-        self._reset_rrt_connect_fields()
-        self._kernel_rrt_connect_init(qpos_start, qpos_goal, envs_idx)
+        self._kernel_reset_rrt_connect_fields()
+        self._kernel_rrt_connect_init(qpos_start, envs_idx, qpos_goal, q_limit_lower, q_limit_upper)
 
         gs.logger.debug("Start RRTConnect planning...")
         time_start = time.time()
         forward_pass = True
         for _ in range(self._rrt_max_nodes):
             self._kernel_rrt_connect_step1(
-                forward_pass=forward_pass,
-                q_limit_lower=self._entity.q_limit[0],
-                q_limit_upper=self._entity.q_limit[1],
-                envs_idx=envs_idx,
+                envs_idx,
+                self._solver.qpos,
+                q_limit_lower,
+                q_limit_upper,
+                self._solver.dyn_state,
+                self._solver.dyn_info,
+                self._solver.rigid_info,
+                forward_pass,
             )
             if is_plan_with_obj:
                 self.update_object(ee_link_idx, obj_link_idx, _pos, _quat, envs_idx)
-            self._solver._kernel_detect_collision()
+            self._solver._detect_collision()
             self._kernel_rrt_connect_step2(
-                forward_pass=forward_pass,
-                ignore_geom_pairs=ignore_geom_pairs,
-                ignore_collision=ignore_collision,
-                envs_idx=envs_idx,
-                is_plan_with_obj=is_plan_with_obj,
-                obj_geom_start=obj_geom_start,
-                obj_geom_end=obj_geom_end,
+                envs_idx,
+                obj_geom_start,
+                obj_geom_end,
+                ignore_geom_pairs,
+                self._solver.collider.collider_state,
+                self._solver.rigid_info,
+                forward_pass,
+                ignore_collision,
+                is_plan_with_obj,
             )
             forward_pass = not forward_pass
 
@@ -890,15 +977,15 @@ class RRTConnect(PathPlanner):
                 break
             if timeout is not None:
                 if time.time() - time_start > timeout:
-                    gs.logger.info(f"RRTConnect planning timeout.")
+                    gs.logger.info("RRTConnect planning timeout.")
                     break
         else:
             gs.logger.info(f"RRTConnect planning exceeded maximum number of nodes ({self._rrt_max_nodes}).")
 
         gs.logger.debug(f"RRTConnect planning time: {time.time() - time_start}")
-        is_invalid = self._rrt_is_active.to_torch(device=gs.device).bool()
-        ts = self._rrt_tree_size.to_torch(device=gs.device)
-        g_n = self._rrt_goal_reached_node_idx.to_torch(device=gs.device)  # B
+        is_invalid = self._rrt_is_active.to_torch(device=gs.device).bool()[envs_idx] | is_goal_out_of_limit
+        ts = self._rrt_n_nodes.to_torch(device=gs.device)
+        g_n = self._rrt_goal_reached_node_idx.to_torch(device=gs.device)[envs_idx]  # B
 
         node_info = self._rrt_node_info.to_torch(device=gs.device)
         parents_idx = node_info["parent_idx"]
@@ -907,28 +994,26 @@ class RRTConnect(PathPlanner):
 
         res = [g_n]
         for _ in range(ts.max() // 2):
-            g_n = parents_idx[g_n, envs_idx_local]
+            g_n = parents_idx[g_n, envs_idx]
             res.append(g_n)
             if torch.all(g_n == 0):
                 break
         res_idx = torch.stack(res[::-1], dim=0)
 
-        c_n = self._rrt_goal_reached_node_idx.to_torch(device=gs.device)  # B
+        c_n = self._rrt_goal_reached_node_idx.to_torch(device=gs.device)[envs_idx]  # B
         res = []
         for _ in range(ts.max() // 2):
-            c_n = children_idx[c_n, envs_idx_local]
+            c_n = children_idx[c_n, envs_idx]
             res.append(c_n)
             if torch.all(c_n == 1):
                 break
         res_idx = torch.cat([res_idx, torch.stack(res, dim=0)], dim=0)
-        sol = configurations[res_idx, envs_idx_local]  # N, B, DoF
+        sol = configurations[res_idx, envs_idx]  # N, B, DoF
 
         if is_invalid.all():
-            if self._solver.n_envs > 0:
-                self._entity.set_qpos(qpos_cur, envs_idx=envs_idx, zero_velocity=False)
-            else:
-                self._entity.set_qpos(qpos_cur, zero_velocity=False)
-            return torch.zeros(num_waypoints, len(envs_idx), sol.shape[-1], device=gs.device), is_invalid
+            self._entity.set_qpos(qpos_cur, envs_idx=envs_idx if self._solver.n_envs else None, zero_velocity=False)
+            sol = torch.zeros((num_waypoints, len(envs_idx), sol.shape[-1]), dtype=gs.tc_float, device=gs.device)
+            return sol, is_invalid
 
         mask = rrt_connect_valid_mask(res_idx)
         if self._solver.n_envs > 1:
@@ -976,10 +1061,7 @@ class RRTConnect(PathPlanner):
             else:
                 is_invalid |= self.check_collision(sol, ignore_geom_pairs, envs_idx).bool()
 
-        if self._solver.n_envs > 0:
-            self._entity.set_qpos(qpos_cur, envs_idx=envs_idx, zero_velocity=False)
-        else:
-            self._entity.set_qpos(qpos_cur, zero_velocity=False)
+        self._entity.set_qpos(qpos_cur, envs_idx=envs_idx if self._solver.n_envs else None, zero_velocity=False)
 
         if is_plan_with_obj:
             self.update_object(ee_link_idx, obj_link_idx, _pos, _quat, envs_idx)
@@ -1021,7 +1103,7 @@ def align_waypoints_length(path: torch.Tensor, mask: torch.Tensor, num_points: i
             continue
         interpolated_path = torch.nn.functional.interpolate(
             t_path[i_b : i_b + 1, :, mask[:, i_b]], size=num_points, mode="linear", align_corners=True
-        ).squeeze(0)
+        )[0]
         res[:, i_b] = interpolated_path.T
     return res
 
@@ -1036,7 +1118,7 @@ def rrt_valid_mask(tensor: torch.Tensor) -> torch.Tensor:
         path tensor in [N, B]
     """
     mask = (tensor > 0.0).to(gs.tc_float)  # N, B
-    mask_float = mask.T.unsqueeze(1)  # B 1, N
+    mask_float = mask.T[:, None]  # B 1, N
     kernel = torch.ones((1, 1, 3), device=tensor.device, dtype=gs.tc_float)
     dilated_mask_float = F.conv1d(mask_float, kernel.to(mask_float.dtype), padding="same")
     dilated_mask = (dilated_mask_float > 0.0).squeeze(1).T
@@ -1053,7 +1135,7 @@ def rrt_connect_valid_mask(tensor: torch.Tensor) -> torch.Tensor:
         path tensor in [N, B]
     """
     mask = (tensor > 0.0).to(gs.tc_float)  # N, B
-    mask_float = mask.T.unsqueeze(1)  # B 1, N
+    mask_float = mask.T[:, None]  # B 1, N
     kernel = torch.ones(1, 1, 3, device=tensor.device, dtype=gs.tc_float)
     dilated_mask_float = F.conv1d(mask_float, kernel.to(mask_float.dtype), padding="same")
     dilated_mask = (dilated_mask_float > 0).squeeze(1).T

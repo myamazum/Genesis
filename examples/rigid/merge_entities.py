@@ -13,62 +13,65 @@ COMB = {
 
 def main():
     parser = argparse.ArgumentParser()
-    parser.add_argument("-v", "--vis", action="store_true", default=False)
-    parser.add_argument("-c", "--comb", type=str, default="urdf2urdf", choices=COMB)
+    parser.add_argument("-v", "--vis", action="store_true", help="Show visualization GUI")
+    parser.add_argument("--comb", type=str, default="urdf2urdf", choices=COMB, help="Entities to merge")
     args = parser.parse_args()
 
-    ########################## init ##########################
-    gs.init(backend=gs.gpu)
-
-    ########################## create a scene ##########################
-    viewer_options = gs.options.ViewerOptions(
-        camera_pos=(0, -3.5, 2.5),
-        camera_lookat=(0.0, 0.0, 0.5),
-        camera_fov=40,
-        max_FPS=60,
-    )
+    gs.init(backend=gs.cpu)
 
     scene = gs.Scene(
-        viewer_options=viewer_options,
         sim_options=gs.options.SimOptions(
             dt=0.01,
+        ),
+        viewer_options=gs.options.ViewerOptions(
+            camera_pos=(0, -3.5, 2.5),
+            camera_lookat=(0.0, 0.0, 0.5),
+            camera_fov=40,
         ),
         show_viewer=args.vis,
     )
 
-    ########################## entities ##########################
-    plane = scene.add_entity(
+    scene.add_entity(
         gs.morphs.Plane(),
     )
 
     if args.comb == "urdf2urdf" or args.comb == "urdf2mjcf":
         gs.logger.info("loading URDF panda arm")
         franka = scene.add_entity(
-            gs.morphs.URDF(file="urdf/panda_bullet/panda_nohand.urdf", merge_fixed_links=False, fixed=True),
+            gs.morphs.URDF(
+                file="urdf/panda_bullet/panda_nohand.urdf",
+                merge_fixed_links=False,
+                fixed=True,
+            ),
         )
     else:
         gs.logger.info("loading MJCF panda arm")
         franka = scene.add_entity(
-            gs.morphs.MJCF(file="xml/franka_emika_panda/panda_nohand.xml"),
+            gs.morphs.MJCF(
+                file="xml/franka_emika_panda/panda_nohand.xml",
+            ),
         )
 
     if args.comb == "urdf2urdf" or args.comb == "mjcf2urdf":
         gs.logger.info("loading URDF panda hand")
-        # NOTE: you need to fix the base link of the attaching entity
         hand = scene.add_entity(
-            gs.morphs.URDF(file="urdf/panda_bullet/hand.urdf", merge_fixed_links=False, fixed=True),
+            gs.morphs.URDF(
+                file="urdf/panda_bullet/hand.urdf",
+                merge_fixed_links=False,
+            ),
         )
     else:
         gs.logger.info("loading MJCF panda hand")
         hand = scene.add_entity(
-            gs.morphs.MJCF(file="xml/franka_emika_panda/hand.xml"),
+            gs.morphs.MJCF(
+                file="xml/franka_emika_panda/hand.xml",
+            ),
         )
 
     print([link.name for link in franka.links])
     print([link.name for link in hand.links])
-    scene.link_entities(franka, hand, "attachment", "hand")
+    hand.attach(franka, "attachment")
 
-    ########################## build ##########################
     scene.build()
 
     arm_joints_name = (
@@ -82,7 +85,6 @@ def main():
     )
     arm_dofs_idx = [franka.get_joint(name).dofs_idx_local[0] for name in arm_joints_name]
 
-    # Optional: set control gains
     franka.set_dofs_kp(
         np.array([4500, 4500, 3500, 3500, 2000, 2000, 2000]),
         arm_dofs_idx,
@@ -103,7 +105,6 @@ def main():
     )
     gripper_dofs_idx = [hand.get_joint(name).dofs_idx_local[0] for name in gripper_joints_name]
 
-    # Optional: set control gains
     hand.set_dofs_kp(
         np.array([100, 100]),
         gripper_dofs_idx,

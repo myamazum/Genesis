@@ -1,213 +1,159 @@
 import argparse
-import multiprocessing
-import os
-import threading
-from functools import partial
-
-import tkinter as tk
-from tkinter import ttk
 
 import numpy as np
-import torch
-from gstaichi._lib import core as _ti_core
-from gstaichi.lang import impl
 
 import genesis as gs
+from genesis.constants import MESH_FORMATS, MJCF_FORMAT, URDF_FORMAT, USD_FORMATS, XACRO_FORMAT
+from genesis.engine.scene import SCENE_FORMAT
+from genesis.ext.pyrender.overlay import ImGuiOverlayPlugin
 
 
 FPS = 60
 
 
-class JointControlGUI:
-    def __init__(self, master, motors_name, motors_position_limit, motors_position):
-        self.master = master
-        self.master.title("Joint Controller")  # Set the window title
-        self.motors_name = motors_name
-        self.motors_position_limit = motors_position_limit
-        self.motors_position = motors_position
-        self.motors_default_position = np.clip(
-            np.zeros(len(motors_name)), motors_position_limit[:, 0], motors_position_limit[:, 1]
-        )
-        self.sliders = []
-        self.values_label = []
-        self.create_widgets()
-        self.reset_motors_position()
+def launch(
+    filename=None, collision=False, rotate=False, scale=1.0, show_link_frame=False, deprecated=False, backend=gs.cpu
+):
+    gs.init(backend=backend)
 
-    def create_widgets(self):
-        for i_m, name in enumerate(self.motors_name):
-            self.update_joint_position(i_m, self.motors_default_position[i_m])
-            min_limit, max_limit = map(float, self.motors_position_limit[i_m])
-            frame = tk.Frame(self.master)
-            frame.pack(pady=5, padx=10, fill=tk.X)
+    if deprecated:
+        gs.logger.warning("'gs view' is deprecated and will be removed in a future release. Use 'gs launch' instead.")
 
-            tk.Label(frame, text=f"{name}", font=("Arial", 12), width=20).pack(side=tk.LEFT)
+    viewer_options = gs.options.ViewerOptions(
+        camera_pos=(3.5, 0.0, 2.5),
+        camera_lookat=(0.0, 0.0, 0.5),
+        camera_fov=40,
+        enable_gui=True,
+    )
+    # The collision geoms are shown in the debug view
+    vis_options = gs.options.VisOptions(
+        debug=collision,
+        show_world_frame=True,
+    )
 
-            slider = ttk.Scale(
-                frame,
-                from_=min_limit,
-                to=max_limit,
-                orient=tk.HORIZONTAL,
-                length=300,
-                command=partial(self.update_joint_position, i_m),
-            )
-            slider.pack(side=tk.LEFT, padx=5)
-            self.sliders.append(slider)
+    # An exported scene carries its entities and physics options, so it is opened as it stands under the inspector's
+    # viewer rather than placed in a scene made here.
+    if filename is not None and filename.lower().endswith(SCENE_FORMAT):
+        scene = gs.Scene.load(filename, show_viewer=True, viewer_options=viewer_options, vis_options=vis_options)
+        entities = scene.entities
+    else:
+        scene = gs.Scene(viewer_options=viewer_options, vis_options=vis_options, show_viewer=True)
 
-            value_label = tk.Label(frame, text=f"{slider.get():.2f}", font=("Arial", 12))
-            value_label.pack(side=tk.LEFT, padx=5)
-            self.values_label.append(value_label)
+        # With no file given, open an empty interactive scene; entities can be added live through the overlay's
+        # "Add Entity / Stage" panel and applied with "Rebuild Scene".
+        entities = []
+        if filename is not None:
+            filename_lower = filename.lower()
+            material = gs.materials.Rigid()
 
-            # Update label dynamically
-            def update_label(s=slider, l=value_label):
-                def callback(event):
-                    l.config(text=f"{s.get():.2f}")
-
-                return callback
-
-            slider.bind("<Motion>", update_label())
-
-        tk.Button(self.master, text="Reset", font=("Arial", 12), command=self.reset_motors_position).pack(pady=20)
-
-    def update_joint_position(self, idx, val):
-        self.motors_position[idx] = float(val)
-
-    def reset_motors_position(self):
-        for i_m, slider in enumerate(self.sliders):
-            slider.set(self.motors_default_position[i_m])
-            self.values_label[i_m].config(text=f"{self.motors_default_position[i_m]:.2f}")
-            self.motors_position[i_m] = self.motors_default_position[i_m]
-
-
-def get_motors_info(robot):
-    motors_dof_idx = []
-    motors_dof_name = []
-    for joint in robot.joints:
-        if joint.type == gs.JOINT_TYPE.FREE:
-            continue
-        elif joint.type == gs.JOINT_TYPE.FIXED:
-            continue
-        dofs_idx_local = robot.get_joint(joint.name).dofs_idx_local
-        if dofs_idx_local:
-            if len(dofs_idx_local) == 1:
-                dofs_name = [joint.name]
+            if filename_lower.endswith(USD_FORMATS):
+                morph = gs.morphs.USD(file=filename, scale=scale)
+                entities = scene.add_stage(morph=morph)
+            elif filename_lower.endswith((URDF_FORMAT, XACRO_FORMAT)):
+                morph_cls = gs.morphs.URDF
+                entities = [
+                    scene.add_entity(
+                        morph_cls(file=filename, scale=scale),
+                        material=material,
+                    )
+                ]
+            elif filename_lower.endswith(MJCF_FORMAT):
+                morph_cls = gs.morphs.MJCF
+                entities = [
+                    scene.add_entity(
+                        morph_cls(file=filename, scale=scale),
+                        material=material,
+                    )
+                ]
+            elif filename_lower.endswith(MESH_FORMATS):
+                morph_cls = gs.morphs.Mesh
+                entities = [
+                    scene.add_entity(
+                        morph_cls(file=filename, scale=scale),
+                        material=material,
+                    )
+                ]
             else:
-                dofs_name = [f"{joint.name}_{i_d}" for i_d in dofs_idx_local]
-            motors_dof_idx += dofs_idx_local
-            motors_dof_name += dofs_name
-    return motors_dof_idx, motors_dof_name
+                gs.raise_exception(
+                    f"Unsupported file format for 'gs launch'. Expected {URDF_FORMAT}, {XACRO_FORMAT}, "
+                    f"{MJCF_FORMAT}, {MESH_FORMATS}, {USD_FORMATS}, or {SCENE_FORMAT}."
+                )
+
+    scene.build()
+    if show_link_frame:
+        scene.visualizer.set_link_frames(link_frames=True)
+
+    # 'enable_gui=True' auto-attaches the ImGui overlay, which owns the simulation through an InteractiveScene:
+    # play/pause/step/reset and per-joint sliders (editable while paused) live in the overlay. Start paused so the
+    # asset can be inspected and posed before the physics simulation is stepped.
+    plugin = next(p for p in scene.viewer.plugins if isinstance(p, ImGuiOverlayPlugin))
+    plugin.interactive_scene.pause()
+
+    t = 0
+    while scene.viewer.is_alive():
+        # Rotate entity if requested, independently of the play/pause state, as a visual turntable.
+        if rotate:
+            t += 1 / FPS
+            quat = gs.utils.geom.xyz_to_quat(np.array([0, 0, t * 50]), rpy=True, degrees=True)
+            for entity in entities:
+                entity.set_quat(quat)
+        scene.step()
 
 
-def clean():
-    print("Cleaned up all genesis and gstaichi cache files...")
-    gs.utils.misc.clean_cache_files()
-    _ti_core.clean_offline_cache_files(os.path.abspath(impl.default_cfg().offline_cache_file_path))
-
-
-def _start_gui(motors_name, motors_position_limit, motors_position, stop_event):
-    def on_close():
-        nonlocal after_id
-        if after_id is not None:
-            root.after_cancel(after_id)
-            after_id = None
-        stop_event.set()
-        root.destroy()
-        root.quit()
-
-    root = tk.Tk()
-    app = JointControlGUI(root, motors_name, motors_position_limit, motors_position)
-    root.protocol("WM_DELETE_WINDOW", on_close)
-
-    def check_event():
-        nonlocal after_id
-        if stop_event.is_set():
-            on_close()
-        elif root.winfo_exists():
-            after_id = root.after(100, check_event)
-
-    after_id = root.after(100, check_event)
-    root.mainloop()
-
-
-def view(filename, collision, rotate, scale=1.0, show_link_frame=False):
-    gs.init(backend=gs.cpu)
+def play(filename=None, collision=False, scale=1.0, backend=gs.cpu):
+    gs.init(backend=backend)
 
     scene = gs.Scene(
-        sim_options=gs.options.SimOptions(
-            gravity=(0.0, 0.0, 0.0),
-        ),
         viewer_options=gs.options.ViewerOptions(
-            camera_pos=(3.5, 0.0, 2.5),
+            camera_pos=(2.0, 2.0, 1.5),
             camera_lookat=(0.0, 0.0, 0.5),
-            camera_fov=40,
-            max_FPS=FPS,
+            enable_gui=True,
         ),
         vis_options=gs.options.VisOptions(
-            show_link_frame=show_link_frame,
-            show_world_frame=True,
+            debug=collision,
         ),
         show_viewer=True,
     )
 
-    if filename.endswith(".urdf"):
-        morph_cls = gs.morphs.URDF
-    elif filename.endswith(".xml"):
-        morph_cls = gs.morphs.MJCF
+    if filename is None:
+        scene.add_entity(gs.morphs.Plane())
+        scene.add_entity(gs.morphs.MJCF(file="xml/franka_emika_panda/panda.xml"))
     else:
-        morph_cls = gs.morphs.Mesh
-    entity = scene.add_entity(
-        morph_cls(file=filename, collision=collision, scale=scale),
-        surface=gs.surfaces.Default(
-            vis_mode="visual" if not collision else "collision",
-        ),
-    )
-    scene.build(compile_kernels=False)
+        filename_lower = filename.lower()
 
-    # Get motor info
-    motors_dof_idx, motors_name = get_motors_info(entity)
-
-    # Get motor position limits.
-    # Makes sure that all joints are bounded, included revolute joints.
-    if motors_dof_idx:
-        motors_position_limit = torch.stack(entity.get_dofs_limit(motors_dof_idx), dim=1).numpy()
-        motors_position_limit[motors_position_limit == -np.inf] = -np.pi
-        motors_position_limit[motors_position_limit == +np.inf] = +np.pi
-
-        # Start the GUI process
-        manager = multiprocessing.Manager()
-        motors_position = manager.list([0.0 for _ in motors_dof_idx])
-        stop_event = multiprocessing.Event()
-        gui_process = multiprocessing.Process(
-            target=_start_gui, args=(motors_name, motors_position_limit, motors_position, stop_event), daemon=True
-        )
-        gui_process.start()
-    else:
-        stop_event = multiprocessing.Event()
-
-    t = 0
-    while scene.viewer.is_alive() and not stop_event.is_set():
-        # Rotate entity if requested
-        if rotate:
-            t += 1 / FPS
-            entity.set_quat(gs.utils.geom.xyz_to_quat(np.array([0, 0, t * 50]), rpy=True, degrees=True))
-
-        if motors_dof_idx:
-            entity.set_dofs_position(
-                position=torch.tensor(motors_position),
-                dofs_idx_local=motors_dof_idx,
-                zero_velocity=True,
+        if filename_lower.endswith(USD_FORMATS):
+            scene.add_stage(morph=gs.morphs.USD(file=filename, scale=scale))
+        elif filename_lower.endswith(URDF_FORMAT):
+            scene.add_entity(gs.morphs.URDF(file=filename, scale=scale))
+        elif filename_lower.endswith(MJCF_FORMAT):
+            scene.add_entity(gs.morphs.MJCF(file=filename, scale=scale))
+        elif filename_lower.endswith(MESH_FORMATS):
+            scene.add_entity(gs.morphs.Mesh(file=filename, scale=scale))
+        else:
+            gs.raise_exception(
+                f"Unsupported file format for 'gs play'. Expected {URDF_FORMAT}, "
+                f"{MJCF_FORMAT}, {MESH_FORMATS}, or {USD_FORMATS}."
             )
-        scene.visualizer.update(force=True)
-    stop_event.set()
-    if motors_dof_idx:
-        gui_process.join()
+
+    scene.build()
+
+    while scene.viewer.is_alive():
+        scene.step()
 
 
-def animate(filename_pattern, fps):
+def replay(filename, envs_idx, backend=gs.cpu):
+    gs.init(backend=backend)
+
+    vis_options = None if envs_idx is None else gs.options.VisOptions(rendered_envs_idx=envs_idx)
+    gs.Scene.load_trajectory(filename, show_viewer=True, vis_options=vis_options).play(loop=True)
+
+
+def animate(filename_pattern, fps, backend=gs.cpu):
     import glob
 
     from PIL import Image
 
-    gs.init()
+    gs.init(backend=backend)
     files = sorted(glob.glob(filename_pattern))
     imgs = []
     for file in files:
@@ -220,30 +166,92 @@ def main():
     parser = argparse.ArgumentParser(description="Genesis CLI")
     subparsers = parser.add_subparsers(dest="command")
 
-    parser_clean = subparsers.add_parser("clean", help="Clean all the files cached by genesis and gstaichi")
+    backend_args = argparse.ArgumentParser(add_help=False)
+    backend_args.add_argument(
+        "-b",
+        "--backend",
+        type=str,
+        choices=[backend.name for backend in gs.constants.backend],
+        default=gs.cpu.name,
+        help="Backend running the simulation. 'cpu' compiles faster and suits a few environments, a GPU backend runs "
+        "many environments faster. 'gpu' picks the first GPU backend available and falls back to 'cpu'. "
+        "Defaults to 'cpu'.",
+    )
 
-    parser_view = subparsers.add_parser("view", help="Visualize a given asset (mesh/URDF/MJCF)")
-    parser_view.add_argument("filename", type=str, help="File to visualize")
-    parser_view.add_argument(
+    launch_args = argparse.ArgumentParser(add_help=False, parents=[backend_args])
+    launch_args.add_argument(
+        "filename",
+        type=str,
+        nargs="?",
+        default=None,
+        help="Optional asset file (Mesh/URDF/MJCF/USD) or exported scene (.gscene). Defaults to an empty "
+        "interactive scene.",
+    )
+    launch_args.add_argument(
         "-c", "--collision", action="store_true", default=False, help="Whether to visualize collision geometry"
     )
-    parser_view.add_argument("-r", "--rotate", action="store_true", default=False, help="Whether to rotate the entity")
-    parser_view.add_argument("-s", "--scale", type=float, default=1.0, help="Scale of the entity")
-    parser_view.add_argument("-l", "--link_frame", action="store_true", default=False, help="Show link frame")
+    launch_args.add_argument("-r", "--rotate", action="store_true", default=False, help="Whether to rotate the entity")
+    launch_args.add_argument("-s", "--scale", type=float, default=1.0, help="Scale of the entity")
+    launch_args.add_argument("-l", "--link_frame", action="store_true", default=False, help="Show link frame")
 
-    parser_animate = subparsers.add_parser("animate", help="Compile a list of image files into a video")
+    subparsers.add_parser("launch", parents=[launch_args], help="Visualize a given asset (Mesh/URDF/MJCF/USD)")
+    subparsers.add_parser("view", parents=[launch_args], help="[DEPRECATED] Alias of 'launch'.")
+
+    parser_play = subparsers.add_parser(
+        "play", parents=[backend_args], help="Interactive viewer with ImGui joint controls and simulation"
+    )
+    parser_play.add_argument(
+        "filename",
+        type=str,
+        nargs="?",
+        default=None,
+        help="Optional asset file (URDF/MJCF/Mesh/USD). Defaults to a demo scene.",
+    )
+    parser_play.add_argument(
+        "-c", "--collision", action="store_true", default=False, help="Visualize collision geometry"
+    )
+    parser_play.add_argument("-s", "--scale", type=float, default=1.0, help="Scale of the entity")
+
+    parser_replay = subparsers.add_parser(
+        "replay", parents=[backend_args], help="Replay a recorded trajectory in the viewer"
+    )
+    parser_replay.add_argument("filename", type=str, help="Trajectory file (.gstraj)")
+    parser_replay.add_argument(
+        "-e",
+        "--envs",
+        type=int,
+        nargs="+",
+        default=None,
+        help="Indices of the environments to render. Rendering fewer environments speeds up the replay of large "
+        "batches. Defaults to the environments rendered when recording.",
+    )
+
+    parser_animate = subparsers.add_parser(
+        "animate", parents=[backend_args], help="Compile a list of image files into a video"
+    )
     parser_animate.add_argument("filename_pattern", type=str, help="Image files, via glob pattern")
     parser_animate.add_argument("--fps", type=int, default=30, help="FPS of the output video")
 
     args = parser.parse_args()
+    backend = None if args.command is None else gs.constants.backend[args.backend]
 
-    if args.command == "clean":
-        clean()
-    elif args.command == "view":
-        view(args.filename, args.collision, args.rotate, args.scale, args.link_frame)
+    if args.command in ("launch", "view"):
+        launch(
+            args.filename,
+            args.collision,
+            args.rotate,
+            args.scale,
+            args.link_frame,
+            deprecated=args.command == "view",
+            backend=backend,
+        )
+    elif args.command == "play":
+        play(args.filename, args.collision, args.scale, backend)
+    elif args.command == "replay":
+        replay(args.filename, args.envs, backend)
     elif args.command == "animate":
-        animate(args.filename_pattern, args.fps)
-    elif args.command == None:
+        animate(args.filename_pattern, args.fps, backend)
+    elif args.command is None:
         parser.print_help()
 
 

@@ -1,11 +1,34 @@
-import gstaichi as ti
+import re
+from typing import TYPE_CHECKING, Annotated, ClassVar
+
+from pydantic import BeforeValidator, ConfigDict, StrictBool, field_validator
+from pydantic_core import PydanticCustomError
 
 import genesis as gs
-from genesis.repr_base import RBC
+from genesis.constants import STRUCTURE
+from genesis.options.options import Options
+
+if TYPE_CHECKING:
+    from genesis.engine.entities.base_entity import Entity
 
 
-@ti.data_oriented
-class Material(RBC):
+SAMPLER_PATTERN = re.compile(r"pbs(-[1-9]\d*)?|random|regular")
+
+
+def _validate_sampler(v: str) -> str:
+    if not isinstance(v, str) or not SAMPLER_PATTERN.fullmatch(v):
+        raise PydanticCustomError(
+            "invalid_sampler",
+            "Input should be 'pbs', 'pbs-<res>' with a positive resolution, 'random', or 'regular'",
+            {"value": v},
+        )
+    return v
+
+
+SamplerType = Annotated[str, BeforeValidator(_validate_sampler)]
+
+
+class Material[EntityT: "Entity"](Options):
     """
     The base class of materials.
 
@@ -14,13 +37,21 @@ class Material(RBC):
     This class should *not* be instantiated directly.
     """
 
-    def __init__(self):
-        self._uid = gs.UID()
+    # Frozen, so that entities share a material as configuration and materials of equal options compare and hash equal
+    model_config = ConfigDict(frozen=True)
 
-    @property
-    def uid(self):
-        return self._uid
+    structure: ClassVar[STRUCTURE]
+    """How the shape and the connectivity of the entities of the material change, which decides how they are drawn and
+    whether their visual geoms admit DynamicVertices."""
 
+    use_visual_raycasting: StrictBool | None = None
+
+    @field_validator("use_visual_raycasting")
     @classmethod
-    def _repr_type(cls):
-        return f"<gs.{cls.__module__.split('.')[-2]}.{cls.__name__}>"
+    def _deprecate_use_visual_raycasting(cls, value: bool | None) -> bool | None:
+        if value is not None:
+            gs.logger.warning(
+                "'use_visual_raycasting' of the material is deprecated. Set it on the entity spec instead, such as "
+                f"'gs.entities.Rigid(use_visual_raycasting={value})'."
+            )
+        return value

@@ -1,10 +1,14 @@
-import gstaichi as ti
+from typing import TYPE_CHECKING, ClassVar
 
-from ..base import Material
+from genesis.constants import STRUCTURE
+
+from ..base import Material, SamplerType
+
+if TYPE_CHECKING:
+    from genesis.engine.entities.sph_entity import SPHEntity
 
 
-@ti.data_oriented
-class Base(Material):
+class Base(Material["SPHEntity"]):
     """
     The base class of SPH materials.
 
@@ -14,23 +18,12 @@ class Base(Material):
 
     Parameters
     ----------
-    sampler: str, optional
-        Particle sampler ('pbs', 'regular', 'random'). Default is 'pbs'.
+    sampler : str, optional
+        Particle sampler. Defaults to 'pbs', which relaxes the particles to a uniform density inside the shape, at the
+        cost of a slower first sampling of each shape, cached afterwards. 'regular' places them on a grid, which leaves
+        the surface stair-stepped. 'random' draws them uniformly, which leaves local density fluctuations.
     """
 
-    def __init__(
-        self,
-        sampler="pbs",  # particle sampler
-    ):
-        super().__init__()
+    structure: ClassVar[STRUCTURE] = STRUCTURE.AMORPHOUS
 
-        self._sampler = sampler
-
-    @classmethod
-    def _repr_type(cls):
-        return f"<gs.materials.SPH.{cls.__name__}>"
-
-    @property
-    def sampler(self):
-        """Particle sampler ('pbs', 'regular', 'random')."""
-        return self._sampler
+    sampler: SamplerType = "pbs"

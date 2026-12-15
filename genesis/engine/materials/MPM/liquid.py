@@ -1,60 +1,56 @@
-import gstaichi as ti
+from typing import Any, ClassVar
+
+from pydantic import StrictBool, model_validator
+
+import quadrants as qd
 
 import genesis as gs
+from genesis.constants import STRUCTURE
 
 from .base import Base
 
 
-@ti.data_oriented
+@qd.data_oriented
 class Liquid(Base):
     """
     The liquid material class for MPM.
 
     Parameters
     ----------
-    E: float, optional
+    E : float, optional
         Young's modulus. Default is 1e6.
-    nu: float, optional
+    nu : float, optional
         Poisson ratio. Default is 0.2.
-    rho: float, optional
-        Density (kg/m^3). Default is 1000.
-    lam: float, optional
-        The first Lame's parameter. Default is None, computed by E and nu.
-    mu: float, optional
-        The second Lame's parameter. Default is None, computed by E and nu.
-    sampler: str, optional
-        Particle sampler ('pbs', 'regular', 'random'). Default is 'pbs'.
-    viscous: str, bool
-        Whether the liquid is viscous. Simply set mu to zero when non-viscuous. Default is False.
+    rho : float, optional
+        Density (kg/m³). Default is 1000.
+    viscous : bool, optional
+        Whether the liquid is viscous. Simply sets mu to zero when non-viscous. Default is False.
     """
 
-    def __init__(
-        self,
-        E=1e6,
-        nu=0.2,
-        rho=1000.0,
-        lam=None,
-        mu=None,
-        viscous=False,
-        sampler="pbs",
-    ):
-        super().__init__(E, nu, rho, lam, mu, sampler)
+    structure: ClassVar[STRUCTURE] = STRUCTURE.AMORPHOUS
 
-        if not viscous:
-            self._mu = 0.0
+    viscous: StrictBool = False
 
-    @ti.func
-    def update_F_S_Jp(self, J, F_tmp, U, S, V, Jp):
-        F_new = ti.Matrix.identity(gs.ti_float, 3) * ti.pow(J, 1.0 / 3.0)
-        S_new = S
-        Jp_new = Jp
-        return F_new, S_new, Jp_new
+    @model_validator(mode="before")
+    @classmethod
+    def _zero_mu_if_inviscid(cls, data: dict[str, Any]) -> dict[str, Any]:
+        if not data.get("viscous", False):
+            data = {**data, "mu": 0.0}
+        return data
 
-    @ti.func
+    @property
+    def needs_svd(self) -> bool:
+        # The viscous term 2 * mu * (F_tmp - U @ V.T) @ F_tmp.T vanishes with mu, which a non-viscous liquid zeroes
+        return self.viscous
+
+    @qd.func
+    def update_F_S_Jp(self, J, F_tmp, U, S, V, Jp, eps):
+        F_proj = qd.Matrix.identity(gs.qd_float, 3) * qd.pow(J, 1.0 / 3.0)
+        return F_proj, S, Jp
+
+    @qd.func
     def update_stress(self, U, S, V, F_tmp, F_new, J, Jp, actu, m_dir):
-        # NOTE: class member function inheritance will still introduce redundant computation graph in taichi
-        stress = 2 * self._mu * (F_tmp - U @ V.transpose()) @ F_tmp.transpose() + ti.Matrix.identity(
-            gs.ti_float, 3
-        ) * self._lam * J * (J - 1)
-
+        stress = 2 * self.mu * (F_tmp - U @ V.transpose()) @ F_tmp.transpose() + qd.Matrix.identity(
+            gs.qd_float, 3
+        ) * self.lam * J * (J - 1)
         return stress

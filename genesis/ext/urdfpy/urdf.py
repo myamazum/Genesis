@@ -1,24 +1,23 @@
 import copy
-import io
 import os
 import time
 import xml.etree.ElementTree as ET
 from collections import OrderedDict
 from typing import List
 
-import networkx as nx
 import numpy as np
+
+import networkx as nx
 import PIL
 import trimesh
-from scipy.spatial.transform import Rotation
 
-from .utils import (
-    configure_origin,
-    get_filename,
-    load_meshes,
-    parse_origin,
-    unparse_origin,
-)
+from genesis.utils.cache import OwnedCache
+
+from .utils import configure_origin, get_filename, load_meshes, parse_origin, unparse_origin
+
+# The meshes loaded from a file, keyed on its path and its modification time. The 'Mesh' objects referencing the file own
+# them, so that a URDF using one file in several links loads it once.
+_MESHES_CACHE = OwnedCache()
 
 
 class URDFType(object):
@@ -97,7 +96,7 @@ class URDFType(object):
                     v = cls._parse_attrib(t, node.attrib[a])
                 except Exception:
                     raise ValueError(
-                        "Missing required attribute {} when parsing an object " "of type {}".format(a, cls.__name__)
+                        "Missing required attribute {} when parsing an object of type {}".format(a, cls.__name__)
                     )
             else:
                 v = None
@@ -140,8 +139,9 @@ class URDFType(object):
                 vs = node.findall(t._TAG)
                 if len(vs) == 0 and r:
                     raise ValueError(
-                        "Missing required subelement(s) of type {} when "
-                        "parsing an object of type {}".format(t.__name__, cls.__name__)
+                        "Missing required subelement(s) of type {} when parsing an object of type {}".format(
+                            t.__name__, cls.__name__
+                        )
                     )
                 v = [t._from_xml(n, node, path) for n in vs]
             kwargs[a] = v
@@ -234,7 +234,7 @@ class URDFType(object):
             if r or v is not None:
                 node.attrib[a] = self._unparse_attrib(t, v)
 
-    def _unparse_simple_elements(self, node, path):
+    def _unparse_simple_elements(self, node):
         """Unparse all Python types from the _ELEMENTS array back into child
         nodes of an XML node.
 
@@ -243,30 +243,21 @@ class URDFType(object):
         node : :class:`object`
             The XML node for this object. Elements will be added as children
             of this node.
-        path : str
-            The string path where the XML file is being written to (used for
-            writing out meshes and image files).
         """
         for a in self._ELEMENTS:
             t, r, m = self._ELEMENTS[a]
             v = getattr(self, a, None)
             if not m:
                 if r or v is not None:
-                    node.append(v._to_xml(node, path))
+                    node.append(v._to_xml(node))
             else:
                 vs = v
                 for v in vs:
-                    node.append(v._to_xml(node, path))
+                    node.append(v._to_xml(node))
 
-    def _unparse(self, path):
+    def _unparse(self):
         """Create a node for this object and unparse all elements and
         attributes in the class arrays.
-
-        Parameters
-        ----------
-        path : str
-            The string path where the XML file is being written to (used for
-            writing out meshes and image files).
 
         Returns
         -------
@@ -275,10 +266,10 @@ class URDFType(object):
         """
         node = ET.Element(self._TAG)
         self._unparse_simple_attribs(node)
-        self._unparse_simple_elements(node, path)
+        self._unparse_simple_elements(node)
         return node
 
-    def _to_xml(self, parent, path):
+    def _to_xml(self, parent):
         """Create and return an XML node for this object.
 
         Parameters
@@ -287,16 +278,13 @@ class URDFType(object):
             The parent node that this element will eventually be added to.
             This base implementation doesn't use this information, but
             classes that override this function may use it.
-        path : str
-            The string path where the XML file is being written to (used for
-            writing out meshes and image files).
 
         Returns
         -------
         node : :class:`xml.etree.ElementTree.Element`
             The newly-created node.
         """
-        return self._unparse(path)
+        return self._unparse()
 
 
 ###############################################################################
@@ -441,6 +429,87 @@ class Cylinder(URDFType):
         return c
 
 
+class Capsule(URDFType):
+    """A capsule whose center is at the local origin.
+
+    Parameters
+    ----------
+    radius : float
+        The radius of the capsule in meters.
+    length : float
+        The length of the capsule in meters.
+    """
+
+    _ATTRIBS = {
+        "radius": (float, True),
+        "length": (float, True),
+    }
+    _TAG = "capsule"
+
+    def __init__(self, radius, length):
+        self.radius = radius
+        self.length = length
+        self._meshes = []
+
+    @property
+    def radius(self):
+        """float : The radius of the capsule in meters."""
+        return self._radius
+
+    @radius.setter
+    def radius(self, value):
+        self._radius = float(value)
+        self._meshes = []
+
+    @property
+    def length(self):
+        """float : The length of the capsule in meters."""
+        return self._length
+
+    @length.setter
+    def length(self, value):
+        self._length = float(value)
+        self._meshes = []
+
+    @property
+    def meshes(self):
+        """list of :class:`~trimesh.base.Trimesh` : The triangular meshes
+        that represent this object.
+        """
+        if len(self._meshes) == 0:
+            self._meshes = [trimesh.creation.capsule(radius=self.radius, height=self.length)]
+        return self._meshes
+
+    def copy(self, prefix="", scale=None):
+        """Create a deep copy with the prefix applied to all names.
+
+        Parameters
+        ----------
+        prefix : str
+            A prefix to apply to all names.
+
+        Returns
+        -------
+        :class:`.Capsule`
+            A deep copy.
+        """
+        if scale is None:
+            scale = 1.0
+        if isinstance(scale, (list, np.ndarray)):
+            if scale[0] != scale[1]:
+                raise ValueError("Cannot rescale capsule geometry with asymmetry in x/y")
+            c = Capsule(
+                radius=self.radius * scale[0],
+                length=self.length * scale[2],
+            )
+        else:
+            c = Capsule(
+                radius=self.radius * scale,
+                length=self.length * scale,
+            )
+        return c
+
+
 class Sphere(URDFType):
     """A sphere whose center is at the local origin.
 
@@ -525,11 +594,15 @@ class Mesh(URDFType):
     _TAG = "mesh"
 
     def __init__(self, filename, scale=None, meshes=None):
-        if meshes is None:
-            meshes = load_meshes(filename)
         self.filename = filename
         self.scale = scale
-        self.meshes = meshes
+        # Meshes left unspecified are loaded on first access, since parsing the URDF tree alone does not need them
+        self._meshes = None
+        # The path is resolved now, so that the meshes load from the directory the mesh was constructed in
+        self._mesh_path = os.path.abspath(filename)
+        self._is_collision = False
+        if meshes is not None:
+            self.meshes = meshes
 
     @property
     def filename(self):
@@ -555,7 +628,26 @@ class Mesh(URDFType):
     def meshes(self):
         """list of :class:`~trimesh.base.Trimesh` : The triangular meshes
         that represent this object.
+
+        The meshes of a visual geometry loaded from its file are shared by every object referencing the same path. They
+        are read-only and must be copied before any in-place modification.
         """
+        if self._meshes is None:
+            # The path is kept as given, since the materials and textures of the file load from its directory
+            key = (self._mesh_path, os.path.getmtime(self._mesh_path))
+            meshes = _MESHES_CACHE.find(key)
+            if meshes is None:
+                meshes = load_meshes(self._mesh_path)
+                # Writing into the shared arrays raises rather than changing the meshes of every object referencing the file
+                for m in meshes:
+                    m.vertices.flags.writeable = False
+                    m.faces.flags.writeable = False
+            meshes = _MESHES_CACHE.own(self, key, meshes)
+            # Combine collision geometry meshes but keep visual ones separate to preserve colors and textures
+            if self._is_collision:
+                meshes = [m.copy(include_cache=True, include_visual=False) for m in meshes]
+                meshes = [meshes[0] + meshes[1:]]
+            self.meshes = meshes
         return self._meshes
 
     @meshes.setter
@@ -568,7 +660,7 @@ class Mesh(URDFType):
                 raise ValueError("Mesh must have at least one trimesh.Trimesh")
             for m in value:
                 if not isinstance(m, trimesh.Trimesh):
-                    raise TypeError("Mesh requires a trimesh.Trimesh or a " "list of them")
+                    raise TypeError("Mesh requires a trimesh.Trimesh or a list of them")
         elif isinstance(value, trimesh.Trimesh):
             value = [value]
         else:
@@ -578,40 +670,17 @@ class Mesh(URDFType):
     @classmethod
     def _from_xml(cls, node, root, path):
         kwargs = cls._parse(node, root, path)
-
-        # Load the mesh, combining collision geometry meshes but keeping
-        # visual ones separate to preserve colors and textures
-        fn = get_filename(path, kwargs["filename"])
         parent = next((p for p in root.iter() if node in p))
         grandparent = next((p for p in root.iter() if parent in p))
         assert grandparent.tag in (Visual._TAG, Collision._TAG)
-        combine = grandparent.tag == Collision._TAG
 
-        meshes = load_meshes(fn)
-        if combine:
-            # Delete visuals for simplicity
-            for m in meshes:
-                m.visual = trimesh.visual.ColorVisuals(mesh=m)
-            meshes = [meshes[0] + meshes[1:]]
-        kwargs["meshes"] = meshes
+        mesh = Mesh(**kwargs)
+        mesh._mesh_path = get_filename(path, kwargs["filename"])
+        mesh._is_collision = grandparent.tag == Collision._TAG
+        return mesh
 
-        return Mesh(**kwargs)
-
-    def _to_xml(self, parent, path):
-        # Get the filename
-        fn = get_filename(path, self.filename, makedirs=True)
-
-        # Export the meshes as a single file
-        # meshes = self.meshes
-        # if len(meshes) == 1:
-        #     meshes = meshes[0]
-        # elif os.path.splitext(fn)[1] == ".glb":
-        #     meshes = trimesh.scene.Scene(geometry=meshes)
-        # trimesh.exchange.export.export_mesh(meshes, fn)
-
-        # Unparse the node
-        node = self._unparse(path)
-        return node
+    def _to_xml(self, parent):
+        return self._unparse()
 
     def copy(self, prefix="", scale=None):
         """Create a deep copy with the prefix applied to all names.
@@ -636,7 +705,7 @@ class Mesh(URDFType):
             for i, m in enumerate(meshes):
                 meshes[i] = m.apply_transform(sm)
         base, fn = os.path.split(self.filename)
-        fn = "{}{}".format(prefix, self.filename)
+        fn = "{}{}".format(prefix, fn)
         m = Mesh(
             filename=os.path.join(base, fn),
             scale=(self.scale.copy() if self.scale is not None else None),
@@ -657,6 +726,8 @@ class Geometry(URDFType):
         Box geometry.
     cylinder : :class:`.Cylinder`
         Cylindrical geometry.
+    capsule : :class:`.Capsule`
+        Capsule geometry.
     sphere : :class:`.Sphere`
         Spherical geometry.
     mesh : :class:`.Mesh`
@@ -666,16 +737,18 @@ class Geometry(URDFType):
     _ELEMENTS = {
         "box": (Box, False, False),
         "cylinder": (Cylinder, False, False),
+        "capsule": (Capsule, False, False),
         "sphere": (Sphere, False, False),
         "mesh": (Mesh, False, False),
     }
     _TAG = "geometry"
 
-    def __init__(self, box=None, cylinder=None, sphere=None, mesh=None):
-        if box is None and cylinder is None and sphere is None and mesh is None:
+    def __init__(self, box=None, cylinder=None, capsule=None, sphere=None, mesh=None):
+        if box is None and cylinder is None and capsule is None and sphere is None and mesh is None:
             raise ValueError("At least one geometry element must be set")
         self.box = box
         self.cylinder = cylinder
+        self.capsule = capsule
         self.sphere = sphere
         self.mesh = mesh
 
@@ -700,6 +773,17 @@ class Geometry(URDFType):
         if value is not None and not isinstance(value, Cylinder):
             raise TypeError("Expected Cylinder type")
         self._cylinder = value
+
+    @property
+    def capsule(self):
+        """:class:`.Capsule` : Capsule geometry."""
+        return self._capsule
+
+    @capsule.setter
+    def capsule(self, value):
+        if value is not None and not isinstance(value, Capsule):
+            raise TypeError("Expected Capsule type")
+        self._capsule = value
 
     @property
     def sphere(self):
@@ -732,6 +816,8 @@ class Geometry(URDFType):
             return self.box
         if self.cylinder is not None:
             return self.cylinder
+        if self.capsule is not None:
+            return self.capsule
         if self.sphere is not None:
             return self.sphere
         if self.mesh is not None:
@@ -761,6 +847,7 @@ class Geometry(URDFType):
         v = Geometry(
             box=(self.box.copy(prefix=prefix, scale=scale) if self.box else None),
             cylinder=(self.cylinder.copy(prefix=prefix, scale=scale) if self.cylinder else None),
+            capsule=(self.capsule.copy(prefix=prefix, scale=scale) if self.capsule else None),
             sphere=(self.sphere.copy(prefix=prefix, scale=scale) if self.sphere else None),
             mesh=(self.mesh.copy(prefix=prefix, scale=scale) if self.mesh else None),
         )
@@ -810,7 +897,7 @@ class Texture(URDFType):
         if isinstance(value, np.ndarray):
             value = PIL.Image.fromarray(value)
         elif not isinstance(value, PIL.Image.Image):
-            raise ValueError("Texture only supports numpy arrays " "or PIL images")
+            raise ValueError("Texture only supports numpy arrays or PIL images")
         self._image = value
 
     @classmethod
@@ -823,12 +910,8 @@ class Texture(URDFType):
 
         return Texture(**kwargs)
 
-    def _to_xml(self, parent, path):
-        # Save the image
-        filepath = get_filename(path, self.filename, makedirs=True)
-        self.image.save(filepath)
-
-        return self._unparse(path)
+    def _to_xml(self, parent):
+        return self._unparse()
 
     def copy(self, prefix="", scale=None):
         """Create a deep copy with the prefix applied to all names.
@@ -906,7 +989,7 @@ class Material(URDFType):
                 image = PIL.Image.open(value)
                 value = Texture(filename=value, image=image)
             elif not isinstance(value, Texture):
-                raise ValueError("Invalid type for texture -- expect path to " "image or Texture")
+                raise ValueError("Invalid type for texture -- expect path to image or Texture")
         self._texture = value
 
     @classmethod
@@ -921,12 +1004,12 @@ class Material(URDFType):
 
         return Material(**kwargs)
 
-    def _to_xml(self, parent, path):
+    def _to_xml(self, parent):
         # Simplify materials by collecting them at the top level.
 
         # For top-level elements, save the full material specification
         if parent.tag == "robot":
-            node = self._unparse(path)
+            node = self._unparse()
             if self.color is not None:
                 color = ET.Element("color")
                 color.attrib["rgba"] = np.array2string(self.color)[1:-1]
@@ -1008,16 +1091,16 @@ class Collision(URDFType):
 
     @origin.setter
     def origin(self, value):
-        self._origin = configure_origin(value)
+        self._origin = configure_origin(value, default=True)
 
     @classmethod
     def _from_xml(cls, node, root, path):
         kwargs = cls._parse(node, root, path)
-        kwargs["origin"] = parse_origin(node)
+        kwargs["origin"] = parse_origin(node, default=True)
         return Collision(**kwargs)
 
-    def _to_xml(self, parent, path):
-        node = self._unparse(path)
+    def _to_xml(self, parent):
+        node = self._unparse()
         node.append(unparse_origin(self.origin))
         return node
 
@@ -1104,7 +1187,7 @@ class Visual(URDFType):
 
     @origin.setter
     def origin(self, value):
-        self._origin = configure_origin(value)
+        self._origin = configure_origin(value, default=True)
 
     @property
     def material(self):
@@ -1121,11 +1204,11 @@ class Visual(URDFType):
     @classmethod
     def _from_xml(cls, node, root, path):
         kwargs = cls._parse(node, root, path)
-        kwargs["origin"] = parse_origin(node)
+        kwargs["origin"] = parse_origin(node, default=True)
         return Visual(**kwargs)
 
-    def _to_xml(self, parent, path):
-        node = self._unparse(path)
+    def _to_xml(self, parent):
+        node = self._unparse()
         node.append(unparse_origin(self.origin))
         return node
 
@@ -1165,7 +1248,7 @@ class Inertial(URDFType):
     inertia : (3,3) float
         The 3x3 symmetric rotational inertia matrix.
     origin : (4,4) float, optional
-        The pose of the inertials relative to the link frame.
+        The pose of the inertial relative to the link frame.
         Defaults to identity if not specified.
     """
 
@@ -1183,7 +1266,7 @@ class Inertial(URDFType):
 
     @mass.setter
     def mass(self, value):
-        self._mass = float(value)
+        self._mass = float(value) if value is not None else None
 
     @property
     def inertia(self):
@@ -1204,12 +1287,12 @@ class Inertial(URDFType):
 
     @origin.setter
     def origin(self, value):
-        self._origin = configure_origin(value)
+        self._origin = configure_origin(value, default=False)
 
     @classmethod
     def _from_xml(cls, node, root, path):
-        origin = parse_origin(node)
-        mass = float(node.find("mass").attrib["value"])
+        origin = parse_origin(node, default=False)
+        mass = float(n.attrib["value"]) if (n := node.find("mass")) is not None else None
         n = node.find("inertia")
         xx = float(n.attrib["ixx"])
         xy = float(n.attrib["ixy"])
@@ -1220,12 +1303,14 @@ class Inertial(URDFType):
         inertia = np.array([[xx, xy, xz], [xy, yy, yz], [xz, yz, zz]], dtype=np.float64)
         return Inertial(mass=mass, inertia=inertia, origin=origin)
 
-    def _to_xml(self, parent, path):
+    def _to_xml(self, parent):
         node = ET.Element("inertial")
-        node.append(unparse_origin(self.origin))
-        mass = ET.Element("mass")
-        mass.attrib["value"] = str(self.mass)
-        node.append(mass)
+        if self.origin is not None:
+            node.append(unparse_origin(self.origin))
+        if self.mass is not None:
+            mass = ET.Element("mass")
+            mass.attrib["value"] = str(self.mass)
+            node.append(mass)
         inertia = ET.Element("inertia")
         inertia.attrib["ixx"] = str(self.inertia[0, 0])
         inertia.attrib["ixy"] = str(self.inertia[0, 1])
@@ -1251,7 +1336,7 @@ class Inertial(URDFType):
         """
         if mass is None:
             mass = self.mass
-        if origin is None:
+        if origin is None and self.origin is not None:
             origin = self.origin.copy()
         if inertia is None:
             inertia = self.inertia.copy()
@@ -1397,7 +1482,7 @@ class JointLimit(URDFType):
 
     Parameters
     ----------
-    effort : float
+    effort : float, optional
         The maximum joint effort (N for prismatic joints, Nm for revolute).
     velocity : float
         The maximum joint velocity (m/s for prismatic joints, rad/s for
@@ -1417,9 +1502,6 @@ class JointLimit(URDFType):
     _TAG = "limit"
 
     def __init__(self, effort=None, velocity=None, lower=None, upper=None):
-        if effort is None:
-            effort = 0.0
-
         if velocity is None:
             velocity = 0.0
 
@@ -1435,7 +1517,9 @@ class JointLimit(URDFType):
 
     @effort.setter
     def effort(self, value):
-        self._effort = float(value)
+        if value is not None:
+            value = float(value)
+        self._effort = value
 
     @property
     def velocity(self):
@@ -1748,8 +1832,8 @@ class Actuator(URDFType):
         kwargs["hardwareInterfaces"] = hi
         return Actuator(**kwargs)
 
-    def _to_xml(self, parent, path):
-        node = self._unparse(path)
+    def _to_xml(self, parent):
+        node = self._unparse()
         if self.mechanicalReduction is not None:
             mr = ET.Element("mechanicalReduction")
             mr.text = str(self.mechanicalReduction)
@@ -1834,8 +1918,8 @@ class TransmissionJoint(URDFType):
         kwargs["hardwareInterfaces"] = hi
         return TransmissionJoint(**kwargs)
 
-    def _to_xml(self, parent, path):
-        node = self._unparse(path)
+    def _to_xml(self, parent):
+        node = self._unparse()
         if len(self.hardwareInterfaces) > 0:
             for hi in self.hardwareInterfaces:
                 h = ET.Element("hardwareInterface")
@@ -1956,8 +2040,8 @@ class Transmission(URDFType):
         kwargs["trans_type"] = node.find("type").text
         return Transmission(**kwargs)
 
-    def _to_xml(self, parent, path):
-        node = self._unparse(path)
+    def _to_xml(self, parent):
+        node = self._unparse()
         ttype = ET.Element("type")
         ttype.text = self.trans_type
         node.append(ttype)
@@ -2134,7 +2218,7 @@ class Joint(URDFType):
 
     @origin.setter
     def origin(self, value):
-        self._origin = configure_origin(value)
+        self._origin = configure_origin(value, default=True)
 
     @property
     def limit(self):
@@ -2145,7 +2229,7 @@ class Joint(URDFType):
     def limit(self, value):
         if value is None:
             if self.joint_type in ["prismatic", "revolute"]:
-                raise ValueError("Require joint limit for prismatic and " "revolute joints")
+                raise ValueError("Require joint limit for prismatic and revolute joints")
         elif not isinstance(value, JointLimit):
             raise TypeError("Expected JointLimit type")
         self._limit = value
@@ -2344,11 +2428,11 @@ class Joint(URDFType):
         if axis is not None:
             axis = np.fromstring(axis.attrib["xyz"], sep=" ")
         kwargs["axis"] = axis
-        kwargs["origin"] = parse_origin(node)
+        kwargs["origin"] = parse_origin(node, default=True)
         return Joint(**kwargs)
 
-    def _to_xml(self, parent, path):
-        node = self._unparse(path)
+    def _to_xml(self, parent):
+        node = self._unparse()
         parent = ET.Element("parent")
         parent.attrib["link"] = self.parent
         node.append(parent)
@@ -2566,11 +2650,15 @@ class Link(URDFType):
                     scale = np.repeat(scale, 3)
                 sm[:3, :3] = np.diag(scale)
                 cm = self.collision_mesh.copy()
-                cm.density = self.inertial.mass / cm.volume
+                volume_unscaled = cm.volume
                 cm.apply_transform(sm)
+                volume_scaled = cm.volume
                 cmm = np.eye(4)
                 cmm[:3, 3] = cm.center_mass
-                inertial = Inertial(mass=cm.mass, inertia=cm.moment_inertia, origin=cmm)
+                mass = None
+                if self.inertial.mass is not None:
+                    mass = self.inertial.mass * (volume_scaled / volume_unscaled)
+                inertial = Inertial(mass=mass, inertia=cm.moment_inertia, origin=cmm)
 
         visuals = None
         if not collision_only:
@@ -2650,17 +2738,17 @@ class URDF(URDFType):
 
         for x in self._joints:
             if x.name in self._joint_map:
-                raise ValueError("Two joints with name {} " "found".format(x.name))
+                raise ValueError("Two joints with name {} found".format(x.name))
             self._joint_map[x.name] = x
 
         for x in self._transmissions:
             if x.name in self._transmission_map:
-                raise ValueError("Two transmissions with name {} " "found".format(x.name))
+                raise ValueError("Two transmissions with name {} found".format(x.name))
             self._transmission_map[x.name] = x
 
         for x in self._materials:
             if x.name in self._material_map:
-                raise ValueError("Two materials with name {} " "found".format(x.name))
+                raise ValueError("Two materials with name {} found".format(x.name))
             self._material_map[x.name] = x
 
         # Synchronize materials between links and top-level set
@@ -3527,30 +3615,9 @@ class URDF(URDFType):
             other_xml=self.other_xml,
         )
 
-    def save(self, file_obj):
-        """Save this URDF to a file.
-
-        Parameters
-        ----------
-        file_obj : str or file-like object
-            The file to save the URDF to. Should be the path to the
-            ``.urdf`` XML file. Any paths in the URDF should be specified
-            as relative paths to the ``.urdf`` file instead of as ROS
-            resources.
-
-        Returns
-        -------
-        urdf : :class:`.URDF`
-            The parsed URDF.
-        """
-        if isinstance(file_obj, str):
-            path = os.path.dirname(file_obj)
-        else:
-            path = os.path.dirname(os.path.realpath(file_obj.name))
-
-        node = self._to_xml(None, path)
-        tree = ET.ElementTree(node)
-        tree.write(file_obj, pretty_print=True, xml_declaration=True, encoding="utf-8")
+    def to_xml(self):
+        """Return the XML document of this URDF as the root node of an element tree."""
+        return self._to_xml(None)
 
     def join(self, other, link, origin=None, name=None, prefix=""):
         """Join another URDF to this one by rigidly fixturing the two at a link.
@@ -3717,7 +3784,7 @@ class URDF(URDFType):
         for t in self.transmissions:
             for joint in t.joints:
                 if joint.name not in self._joint_map:
-                    raise ValueError("Transmission {} has invalid joint name " "{}".format(t.name, joint.name))
+                    raise ValueError("Transmission {} has invalid joint name {}".format(t.name, joint.name))
 
     def _validate_graph(self):
         """Raise an exception if the link-joint structure is invalid.
@@ -3744,7 +3811,7 @@ class URDF(URDFType):
                 for n in cc:
                     cluster.append(n.name)
                 link_clusters.append(cluster)
-            message = "Links are not all connected. " "Connected components are:"
+            message = "Links are not all connected. Connected components are:"
             for lc in link_clusters:
                 message += "\n\t"
                 for n in lc:
@@ -3783,7 +3850,7 @@ class URDF(URDFType):
                     joint_cfg[joint] = cfg[joint]
         elif isinstance(cfg, (list, tuple, np.ndarray)):
             if len(cfg) != len(self.actuated_joints):
-                raise ValueError("Cfg must have same length as actuated joints " "if specified as a numerical array")
+                raise ValueError("Cfg must have same length as actuated joints if specified as a numerical array")
             for joint, value in zip(self.actuated_joints, cfg):
                 joint_cfg[joint] = value
         else:
@@ -3847,8 +3914,8 @@ class URDF(URDFType):
         kwargs["other_xml"] = data
         return URDF(**kwargs)
 
-    def _to_xml(self, parent, path):
-        node = self._unparse(path)
+    def _to_xml(self, parent):
+        node = self._unparse()
         if self.other_xml:
             extra_tree = ET.fromstring(self.other_xml)
             for child in extra_tree:
@@ -3926,12 +3993,8 @@ class URDF(URDFType):
                 for grandchild_node in G.successors(child_node):
                     joint_edge_vec1 = norm_vec(G_pos[parent_node] - G_pos[child_node])
                     joint_edge_vec2 = norm_vec(G_pos[grandchild_node] - G_pos[child_node])
-                    joint_rotmat = rotation_matrix_from_vectors(
-                        joint_edge_vec1, joint_edge_vec2
-                    )  # broken down into joint axis and initial pose
-                    joint_rotvec = Rotation.from_matrix(joint_rotmat).as_rotvec()
-                    joint_init_ang = np.linalg.norm(joint_rotvec)
-                    joint_axis = joint_rotvec / joint_init_ang  # the same as np.cross(joint_edge_vec2, joint_edge_vec1)
+                    joint_axis = np.cross(joint_edge_vec1, joint_edge_vec2)
+                    joint_axis /= np.linalg.norm(joint_axis)
                     joint_origin_rotmat = np.eye(3)
                     joint_origin = xyz_rotmat_to_matrix(joint_xyz, joint_origin_rotmat)
                     joint = Joint(

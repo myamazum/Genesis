@@ -1,13 +1,15 @@
+import numbers
+
 import numpy as np
-import gstaichi as ti
+import torch
 
 import genesis as gs
 import genesis.utils.geom as gu
 import genesis.utils.particle as pu
+from genesis.engine.entities.particle_entity import ParticleEntity, check_particles_inside_boundary
 from genesis.repr_base import RBC
 
 
-@ti.data_oriented
 class Emitter(RBC):
     """
     A particle emitter for fluid or material simulation.
@@ -17,42 +19,31 @@ class Emitter(RBC):
 
     Parameters
     ----------
+    entity : ParticleEntity
+        The entity holding the particles the emitter releases.
     max_particles : int
         The maximum number of particles that this emitter can handle.
     """
 
-    def __init__(self, max_particles):
+    def __init__(self, entity: "ParticleEntity", max_particles: int) -> None:
         self._uid = gs.UID()
-        self._entity = None
-
+        self._entity = entity
         self._max_particles = max_particles
+        self._next_particle = 0
 
         self._acc_droplet_len = 0.0  # accumulated droplet length to be emitted
 
         gs.logger.info(
-            f"Creating ~<{self._repr_type()}>~. id: ~~~<{self._uid}>~~~, max_particles: ~<{max_particles}>~."
+            f"Creating ~<{self.__repr_name__()}>~. id: ~~~<{self._uid}>~~~, max_particles: ~<{max_particles}>~, "
+            f"entity: ~<{entity._repr_briefer()}>~."
         )
-
-    def set_entity(self, entity):
-        """
-        Assign an entity to the emitter and initialize relevant simulation and solver references.
-
-        Parameters
-        ----------
-        entity : Entity
-            The entity to associate with the emitter. This entity should contain the solver, simulation context, and particle sampler.
-        """
-        self._entity = entity
-        self._sim = entity.sim
-        self._solver = entity.solver
-        self._next_particle = 0
-        gs.logger.info(f"~<{self._repr_briefer()}>~ created using ~<{entity._repr_briefer()}.")
 
     def reset(self):
         """
-        Reset the emitter's internal particle index to start emitting from the beginning.
+        Reset the emitter's internal particle index and accumulated droplet length to start emitting from the beginning.
         """
         self._next_particle = 0
+        self._acc_droplet_len = 0.0
 
     def emit(
         self,
@@ -71,9 +62,12 @@ class Emitter(RBC):
         Parameters
         ----------
         droplet_shape : str
-            The shape of the emitted droplet. Options: "circle", "sphere", "square", "rectangle".
+            The shape of the emitted droplet. Options: "circle", "sphere", "square", "rectangle", "omni". An "omni"
+            droplet is a spherical shell of particles moving radially outward, filled between 0.4 and 1.0 times its
+            radius, and is emitted at every call whatever `droplet_length`, `direction` and `theta`.
         droplet_size : float or tuple
-            Size of the droplet. A single float for symmetric shapes, or a tuple of (width, height) for rectangles.
+            Size of the droplet. A single float for symmetric shapes (the diameter for "circle", "sphere" and "omni"),
+            or a tuple of (width, height) for rectangles.
         droplet_length : float, optional
             Length of the droplet in the emitting direction. If None, calculated from speed and simulation timing.
         pos : tuple of float
@@ -85,17 +79,19 @@ class Emitter(RBC):
         speed : float
             Emission speed of the particles.
         p_size : float, optional
-            Particle size used for filling the droplet. Defaults to the solver's particle size.
+            Particle size used for filling the droplet. Defaults to the solver's particle size. It only sets the number
+            of particles emitted, while the particles keep the size of the solver in simulation and rendering.
 
         Raises
         ------
         Exception
-            If the shape is unsupported or the emission would place particles outside the simulation boundary.
+            If the shape is unsupported, the size is invalid, or the emission would place particles outside the
+            simulation boundary.
         """
         assert self._entity is not None
 
-        if droplet_shape in ["circle", "sphere", "square"]:
-            assert isinstance(droplet_size, (int, float))
+        if droplet_shape in ["circle", "sphere", "square", "omni"]:
+            assert isinstance(droplet_size, numbers.Real)
         elif droplet_shape == "rectangle":
             assert isinstance(droplet_size, (tuple, list)) and len(droplet_size) == 2
         else:
@@ -107,170 +103,87 @@ class Emitter(RBC):
         else:
             direction = gu.normalize(direction)
 
-        p_size = self._solver.particle_size if p_size is None else p_size
+        p_size = self._entity.particle_size if p_size is None else p_size
 
-        if droplet_length is None:
-            # Use the speed to determine the length of the droplet in the emitting direction
-            droplet_length = speed * self._solver.substep_dt * self._sim.substeps + self._acc_droplet_len
-            if droplet_length < p_size:  # too short, so we should not emit
-                self._acc_droplet_len = droplet_length
-                droplet_length = 0.0
-            else:
-                self._acc_droplet_len = 0.0
+        if droplet_shape == "omni":
+            if not 0.0 < droplet_size < float("inf"):
+                gs.raise_exception(f"The size of an omni droplet must be positive and finite, got {droplet_size}.")
+            offsets = pu.shell_to_particles(
+                p_size=p_size,
+                outer_radius=droplet_size / 2,
+                inner_radius=0.2 * droplet_size,
+                sampler=self._entity.sampler,
+            )
+            positions = np.asarray(pos, dtype=gs.np_float) + offsets
+            dists = np.linalg.norm(offsets, axis=1)
+            positions[dists < gs.EPS] = gs.EPS
+            vels = (speed / (dists[:, None] + gs.EPS)) * offsets
+        else:
+            if droplet_length is None:
+                # Use the speed to determine the length of the droplet in the emitting direction
+                droplet_length = speed * self._entity.solver.sim.dt + self._acc_droplet_len
+                if droplet_length < p_size:  # too short, so we should not emit
+                    self._acc_droplet_len = droplet_length
+                    droplet_length = 0.0
+                else:
+                    self._acc_droplet_len = 0.0
 
-        if droplet_length > 0.0:
+            if droplet_length <= 0.0:
+                gs.logger.debug("Droplet length is too short for current step. Skipping to next step.")
+                return
+
             if droplet_shape == "circle":
-                positions = pu.cylinder_to_particles(
+                offsets = pu.cylinder_to_particles(
                     p_size=p_size,
                     radius=droplet_size / 2,
                     height=droplet_length,
                     sampler=self._entity.sampler,
                 )
             elif droplet_shape == "sphere":  # sphere droplet ignores droplet_length
-                positions = pu.sphere_to_particles(
+                offsets = pu.sphere_to_particles(
                     p_size=p_size,
                     radius=droplet_size / 2,
                     sampler=self._entity.sampler,
                 )
             elif droplet_shape == "square":
-                positions = pu.box_to_particles(
+                offsets = pu.box_to_particles(
                     p_size=p_size,
                     size=np.array([droplet_size, droplet_size, droplet_length]),
                     sampler=self._entity.sampler,
                 )
-            elif droplet_shape == "rectangle":
-                positions = pu.box_to_particles(
+            else:
+                offsets = pu.box_to_particles(
                     p_size=p_size,
                     size=np.array([droplet_size[0], droplet_size[1], droplet_length]),
                     sampler=self._entity.sampler,
                 )
-            else:
-                gs.raise_exception()
 
             positions = gu.transform_by_trans_R(
-                positions.astype(gs.np_float, copy=False),
+                offsets.astype(gs.np_float, copy=False),
                 np.asarray(pos, dtype=gs.np_float),
                 gu.z_up_to_R(direction) @ gu.axis_angle_to_R(np.array([0.0, 0.0, 1.0], dtype=gs.np_float), theta),
             )
-
-            positions = np.tile(positions[np.newaxis], (self._sim._B, 1, 1))
-
-            if not self._solver.boundary.is_inside(positions):
-                gs.raise_exception("Emitted particles are outside the boundary.")
-
-            n_particles = positions.shape[1]
-
-            # Expand vels with batch dimension
             vels = speed * direction
-            vels = np.tile(vels.reshape((1, 1, -1)), (self._sim._B, n_particles, 1))
 
-            if n_particles > self._entity.n_particles:
-                gs.logger.warning(
-                    f"Number of particles to emit ({n_particles}) at the current step is larger than the maximum number of particles ({self._entity.n_particles})."
-                )
-
-            self._solver._kernel_set_particles_pos(
-                self._sim.cur_substep_local,
-                self._entity.particle_start + self._next_particle,
-                n_particles,
-                positions,
-            )
-            self._solver._kernel_set_particles_vel(
-                self._sim.cur_substep_local,
-                self._entity.particle_start + self._next_particle,
-                n_particles,
-                vels,
-            )
-            self._solver._kernel_set_particles_active(
-                self._sim.cur_substep_local,
-                self._entity.particle_start + self._next_particle,
-                n_particles,
-                gs.ACTIVE,
-            )
-
-            self._next_particle += n_particles
-
-            # recycle particles
-            if self._next_particle + n_particles > self._entity.n_particles:
-                self._next_particle = 0
-
-            gs.logger.debug(f"Emitted {n_particles} particles. Next particle index: {self._next_particle}.")
-
-        else:
-            gs.logger.debug("Droplet length is too short for current step. Skipping to next step.")
-
-    def emit_omni(self, source_radius=0.1, pos=(0.5, 0.5, 1.0), speed=1.0, particle_size=None):
-        """
-        Use a sphere-shaped source to emit particles in all directions.
-
-        Parameters:
-        ----------
-        source_radius: float, optional
-            The radius of the sphere source. Particles will be emitted from a shell with inner radius using
-            '0.8 * source_radius' and outer radius using source_radius.
-        pos: array_like, shape=(3,)
-            The center of the sphere source.
-        speed: float
-            The speed of the emitted particles.
-        particle_size: float | None
-            The size (diameter) of the emitted particles. The actual number of particles emitted is determined by the
-            volume of the sphere source and the size of the particles. If None, the solver's particle size is used.
-            Note that this particle size only affects computation for number of particles emitted, not the actual size
-            of the particles in simulation and rendering.
-        """
-        assert self._entity is not None
-
-        pos = np.asarray(pos, dtype=gs.np_float)
-
-        if particle_size is None:
-            particle_size = self._solver.particle_size
-
-        positions_ = pu.shell_to_particles(
-            p_size=particle_size,
-            outer_radius=source_radius,
-            inner_radius=source_radius * 0.4,
-            sampler=self._entity.sampler,
-        )
-        positions = pos + positions_
-
-        if not self._solver.boundary.is_inside(positions):
-            gs.raise_exception("Emitted particles are outside the boundary.")
-
-        dists = np.linalg.norm(positions_, axis=1)
-        positions[dists < gs.EPS] = gs.EPS
-        vels = (speed / (dists + gs.EPS)) * positions_
+        check_particles_inside_boundary(positions, self.solver.boundary_lower, self.solver.boundary_upper)
 
         n_particles = len(positions)
         if n_particles > self._entity.n_particles:
-            gs.logger.warning(
+            gs.raise_exception(
                 f"Number of particles to emit ({n_particles}) at the current step is larger than the maximum number "
                 f"of particles ({self._entity.n_particles})."
             )
 
-        self._solver._kernel_set_particles_pos(
-            self._sim.cur_substep_local,
-            self._entity.particle_start + self._next_particle,
-            n_particles,
-            positions,
-        )
-        self._solver._kernel_set_particles_vel(
-            self._sim.cur_substep_local,
-            self._entity.particle_start + self._next_particle,
-            n_particles,
-            vels,
-        )
-        self._solver._kernel_set_particles_active(
-            self._sim.cur_substep_local,
-            self._entity.particle_start + self._next_particle,
-            n_particles,
-            gs.ACTIVE,
-        )
-
-        self._next_particle += n_particles
-
-        # recycle particles
+        # The particles are recycled from the first one once an emission would run past the last one
         if self._next_particle + n_particles > self._entity.n_particles:
             self._next_particle = 0
+        particles_idx = torch.arange(
+            self._next_particle, self._next_particle + n_particles, dtype=gs.tc_int, device=gs.device
+        )
+        self._entity.set_particles_pos(positions, particles_idx)
+        self._entity.set_particles_vel(vels, particles_idx)
+        self._entity.set_particles_active(gs.ACTIVE, particles_idx)
+        self._next_particle = (self._next_particle + n_particles) % self._entity.n_particles
 
         gs.logger.debug(f"Emitted {n_particles} particles. Next particle index: {self._next_particle}.")
 
@@ -292,7 +205,7 @@ class Emitter(RBC):
     @property
     def solver(self):
         """The solver used by the emitter's associated entity."""
-        return self._solver
+        return self._entity.solver
 
     @property
     def next_particle(self):

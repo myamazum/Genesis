@@ -1,15 +1,17 @@
-import torch
+import argparse
 
 import genesis as gs
 
 
 def main():
-    ########################## init ##########################
-    gs.init(seed=0, precision="32", logging_level="debug")
+    parser = argparse.ArgumentParser()
+    parser.add_argument("-v", "--vis", action="store_true", help="Show visualization GUI")
+    parser.add_argument("-s", "--steps", type=int, default=10, help="Number of simulation steps")
+    args = parser.parse_args()
 
-    ########################## create a scene ##########################
+    gs.init(backend=gs.cpu, precision="32", logging_level="info")
+
     scene = gs.Scene(
-        rigid_options=gs.options.RigidOptions(enable_collision=False, gravity=(0, 0, 0)),
         viewer_options=gs.options.ViewerOptions(
             res=(1920, 1080),
             camera_pos=(8.5, 0.0, 4.5),
@@ -28,16 +30,15 @@ def main():
                 {"pos": (0.0, 0.0, 10.0), "radius": 3.0, "color": (15.0, 15.0, 15.0)},
             ],
         ),
+        show_viewer=args.vis,
     )
 
-    ########################## materials ##########################
-
-    ########################## entities ##########################
     # floor
     plane = scene.add_entity(
         morph=gs.morphs.Plane(
             pos=(0.0, 0.0, -0.5),
         ),
+        material=gs.materials.Kinematic(),
         surface=gs.surfaces.Aluminium(
             ior=10.0,
         ),
@@ -50,6 +51,7 @@ def main():
             scale=0.5,
             pos=(0.0, -3, 0.0),
         ),
+        material=gs.materials.Kinematic(),
         surface=gs.surfaces.Rough(
             diffuse_texture=gs.textures.ColorTexture(
                 color=(1.0, 0.5, 0.5),
@@ -63,6 +65,7 @@ def main():
             scale=0.5,
             pos=(0.0, -1.8, 0.0),
         ),
+        material=gs.materials.Kinematic(),
         surface=gs.surfaces.Rough(
             color=(1.0, 1.0, 1.0),
         ),
@@ -74,6 +77,7 @@ def main():
             scale=0.5,
             pos=(0.0, -0.6, 0.0),
         ),
+        material=gs.materials.Kinematic(),
         surface=gs.surfaces.Smooth(
             color=(0.6, 0.8, 1.0),
         ),
@@ -85,6 +89,7 @@ def main():
             scale=0.5,
             pos=(0.0, 0.6, 0.0),
         ),
+        material=gs.materials.Kinematic(),
         surface=gs.surfaces.Iron(
             color=(1.0, 1.0, 1.0),
         ),
@@ -96,6 +101,7 @@ def main():
             scale=0.5,
             pos=(0.0, 1.8, 0.0),
         ),
+        material=gs.materials.Kinematic(),
         surface=gs.surfaces.Gold(
             color=(1.0, 1.0, 1.0),
         ),
@@ -107,6 +113,7 @@ def main():
             scale=0.5,
             pos=(0.0, 3.0, 0.0),
         ),
+        material=gs.materials.Kinematic(),
         surface=gs.surfaces.Glass(
             color=(1.0, 1.0, 1.0),
         ),
@@ -118,7 +125,10 @@ def main():
             scale=0.5,
             pos=(2.0, -3, 0.0),
         ),
-        surface=gs.surfaces.Smooth(color=(1.0, 1.0, 1.0, 0.5)),
+        material=gs.materials.Kinematic(),
+        surface=gs.surfaces.Smooth(
+            color=(1.0, 1.0, 1.0, 0.5),
+        ),
     )
     # asset's own attributes
     scene.add_entity(
@@ -127,6 +137,7 @@ def main():
             scale=0.15,
             pos=(2.2, -2.3, 0.0),
         ),
+        material=gs.materials.Kinematic(),
     )
     # override asset's attributes
     scene.add_entity(
@@ -135,28 +146,25 @@ def main():
             scale=0.15,
             pos=(2.2, -1.0, 0.0),
         ),
+        material=gs.materials.Kinematic(),
         surface=gs.surfaces.Rough(
             diffuse_texture=gs.textures.ImageTexture(
                 image_path="textures/checker.png",
             )
         ),
     )
-    ########################## cameras ##########################
     cam_0 = scene.add_camera(
         res=(1600, 900),
         pos=(8.5, 0.0, 1.5),
         lookat=(3.0, 0.0, 0.7),
         fov=60,
-        GUI=True,
+        GUI=args.vis,
         spp=512,
     )
     scene.build()
-
-    ########################## forward + backward twice ##########################
     scene.reset()
-    horizon = 2000
 
-    for i in range(horizon):
+    for i in range(args.steps):
         scene.step()
         cam_0.render()
 

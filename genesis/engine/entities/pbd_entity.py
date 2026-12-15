@@ -1,17 +1,220 @@
+from dataclasses import dataclass
+from typing import TYPE_CHECKING, ClassVar, Self
+
 import numpy as np
-import gstaichi as ti
-from scipy.spatial import KDTree
+
+import trimesh
+
+import quadrants as qd
 
 import genesis as gs
 import genesis.utils.geom as gu
 import genesis.utils.mesh as mu
-from genesis.engine.entities.base_entity import Entity
-from genesis.engine.entities.particle_entity import ParticleEntity
-import trimesh
+from genesis.engine.entities.particle_entity import ParticleEntity, ParticleEntityDescription, load_morph_vmesh
+from genesis.engine.render_context import DynamicTextureMixin
+from genesis.options.surfaces import Surface
+from genesis.typing import IndexType
+
+if TYPE_CHECKING:
+    from genesis.engine.scene import Scene
+    from genesis.engine.solvers.pbd_solver import PBDSolver
 
 
-@ti.data_oriented
-class PBDTetEntity(ParticleEntity):
+class PBDEntityDescription(ParticleEntityDescription):
+    """Describe one PBD liquid or particle entity as its resolution left it: its sampled particles."""
+
+
+@dataclass(kw_only=True)
+class PBDMeshDescription(PBDEntityDescription):
+    """Describe one PBD entity simulated on a remeshed mesh as its resolution left it: the mesh and its edges.
+
+    The rest lengths of the edges are taken on the particles, so an entity created from this remeshes nothing and reads
+    no asset. The visual mesh stands at the pose of the morph, and 'mesh' is its copy remeshed at the particle size.
+    """
+
+    mesh: "gs.Mesh"
+    mass: float
+    edges: np.ndarray
+    edges_len0: np.ndarray
+
+
+@dataclass(kw_only=True)
+class PBDClothDescription(PBDMeshDescription):
+    """Describe one PBD cloth entity: its particles are the vertices of the remeshed mesh, bent across inner edges.
+
+    Each inner edge joins the two vertices of an edge shared by two faces, then the two vertices facing it, and its rest
+    length is the distance between the last two.
+    """
+
+    inner_edges: np.ndarray
+    inner_edges_len0: np.ndarray
+
+    @classmethod
+    def resolve(cls, spec: "gs.entities.PBD", surface: Surface, particle_size: float) -> Self:
+        """Remesh the morph of a cloth entity spec at the pose of the morph, and derive its edges and inner edges.
+
+        'surface' is the one resolved from the spec, and the mesh is remeshed with edges 'particle_size' long.
+        """
+        vmesh, pos, quat = load_morph_vmesh(spec.morphs[0], surface)
+        vmesh.apply_transform(gu.trans_quat_to_T(pos, quat))
+        if vmesh.area < 1e-6:
+            gs.raise_exception("Input mesh has zero surface area.")
+        mesh = vmesh.copy()
+        mesh.remesh(edge_len_abs=particle_size, fix=False)
+        particles = np.asarray(mesh.verts, dtype=gs.np_float)
+        edges = np.asarray(mesh.get_unique_edges(), dtype=gs.np_int)
+        # Inner edges are two diagonal edges of each quadrilateral formed by adjacent face pairs
+        adjacency, adjacent_edges = trimesh.graph.face_adjacency(mesh=mesh.trimesh, return_edges=True)
+        v3 = np.sum(mesh.faces[adjacency[:, 0]], axis=1) - adjacent_edges[:, 0] - adjacent_edges[:, 1]
+        v4 = np.sum(mesh.faces[adjacency[:, 1]], axis=1) - adjacent_edges[:, 0] - adjacent_edges[:, 1]
+        inner_edges = np.stack([adjacent_edges[:, 0], adjacent_edges[:, 1], v3, v4], axis=1, dtype=gs.np_int)
+        return cls(
+            spec,
+            vmesh.surface,
+            particles,
+            pos,
+            vmesh=vmesh,
+            mesh=mesh,
+            mass=vmesh.area * spec.material.rho,
+            edges=edges,
+            edges_len0=np.linalg.norm(particles[edges[:, 0]] - particles[edges[:, 1]], axis=1),
+            inner_edges=inner_edges,
+            inner_edges_len0=np.linalg.norm(particles[inner_edges[:, 2]] - particles[inner_edges[:, 3]], axis=1),
+        )
+
+
+@dataclass(kw_only=True)
+class PBDElasticDescription(PBDMeshDescription):
+    """Describe one PBD elastic entity: its particles are the vertices of the tetrahedralized remeshed mesh."""
+
+    elems: np.ndarray
+    elems_vol0: np.ndarray
+
+    @classmethod
+    def resolve(cls, spec: "gs.entities.PBD", surface: Surface, particle_size: float) -> Self:
+        """Remesh and tetrahedralize the morph of an elastic entity spec at the pose of the morph.
+
+        'surface' is the one resolved from the spec, and the mesh is remeshed with edges 'particle_size' long. The
+        edges are those of the tetrahedra, each listed once.
+        """
+        morph = spec.morphs[0]
+        vmesh, pos, quat = load_morph_vmesh(morph, surface)
+        vmesh.apply_transform(gu.trans_quat_to_T(pos, quat))
+        if vmesh.volume < 1e-6:
+            gs.raise_exception("Input mesh has zero volume.")
+        mesh = vmesh.copy()
+        mesh.remesh(edge_len_abs=particle_size, fix=True)
+        particles, elems, *_ = mesh.tetrahedralize(mu.generate_tetgen_config_from_morph(morph))
+        particles = particles.astype(gs.np_float, copy=False)
+        elems = elems.astype(gs.np_int, copy=False)
+        # The six edges of each tetrahedron, sorted so that an edge shared by several elements appears once
+        elems_edges = elems[:, ((0, 1), (0, 2), (0, 3), (1, 2), (1, 3), (2, 3))].reshape((-1, 2))
+        edges = np.unique(np.sort(elems_edges, axis=1), axis=0)
+        return cls(
+            spec,
+            vmesh.surface,
+            particles,
+            pos,
+            vmesh=vmesh,
+            mesh=mesh,
+            mass=vmesh.volume * spec.material.rho,
+            edges=edges,
+            edges_len0=np.linalg.norm(particles[edges[:, 0]] - particles[edges[:, 1]], axis=1),
+            elems=elems,
+            elems_vol0=np.linalg.det(particles[elems[:, 1:]] - particles[elems[:, :1]]) / 6.0,
+        )
+
+
+class PBDBaseEntity(ParticleEntity):
+    """
+    Base class for PBD entity.
+    """
+
+    _description_cls: ClassVar[type[PBDEntityDescription]]
+
+    def __init__(
+        self,
+        scene: "Scene",
+        solver: "PBDSolver",
+        desc: PBDEntityDescription,
+        particle_size: float,
+        idx: int,
+        particle_start: int,
+        need_skinning: bool = True,
+    ) -> None:
+        super().__init__(scene, solver, desc, particle_size, idx, particle_start, need_skinning)
+
+    @gs.assert_built
+    def fix_particles_to_link(self, link_idx, particles_idx_local=None, envs_idx=None):
+        """
+        Attach some particles to a rigid link, which carries them along until they are released.
+
+        Parameters
+        ----------
+        link_idx : int
+            Global index of the rigid link.
+        particles_idx_local : int | array_like, shape ([M,] N)
+            Index of the particles relative to this entity.
+        envs_idx : None | int | array_like, shape (M,), optional
+            The indices of the environments to set. If None, all environments will be set. Defaults to None.
+        """
+        particles_idx = self._get_global_idx(
+            particles_idx_local, self._n_particles, self._particle_start, unsafe=True, batched_idx=True
+        )
+        self._solver.fix_particles_to_link(link_idx, particles_idx, envs_idx)
+
+    @gs.assert_built
+    def fix_particles(self, particles_idx_local=None, envs_idx=None, zero_velocity=True):
+        """
+        Fix the position of some particles in the simulation.
+
+        Parameters
+        ----------
+        particles_idx_local : int | array_like, shape ([M,] N)
+            Index of the particles relative to this entity.
+        envs_idx : None | int | array_like, shape (M,), optional
+            The indices of the environments to set. If None, all environments will be set. Defaults to None.
+        zero_velocity : bool, optional
+            Whether to zero the velocity of the particles. Defaults to True.
+        """
+        particles_idx = self._get_global_idx(
+            particles_idx_local, self._n_particles, self._particle_start, unsafe=True, batched_idx=True
+        )
+        if zero_velocity:
+            self._solver.set_particles_vel(0.0, particles_idx, envs_idx)
+        self._solver.fix_particles(particles_idx, envs_idx)
+
+    @gs.assert_built
+    def release_particles(
+        self,
+        particles_idx_local: IndexType | None = None,
+        envs_idx: IndexType | None = None,
+    ) -> None:
+        """
+        Release some of the attached particles, allowing them to move freely again.
+
+        Parameters
+        ----------
+        particles_idx_local : int | array_like, shape ([M,] N)
+            Index of the particles relative to this entity.
+        envs_idx : None | int | array_like, shape (M,), optional
+            The indices of the environments to set. If None, all environments will be set. Defaults to None.
+        """
+        particles_idx = self._get_global_idx(
+            particles_idx_local, self._n_particles, self._particle_start, unsafe=True, batched_idx=True
+        )
+        self._solver.release_particles(particles_idx, envs_idx)
+
+    # ------------------------------------------------------------------------------------
+    # --------------------------------- naming methods -----------------------------------
+    # ------------------------------------------------------------------------------------
+
+    def _get_morph_identifier(self) -> str:
+        return f"pbd_{super()._get_morph_identifier()}"
+
+
+@qd.data_oriented
+class PBDTetEntity(DynamicTextureMixin, PBDBaseEntity):
     """
     PBD entity represented by tetrahedral elements.
 
@@ -21,12 +224,8 @@ class PBDTetEntity(ParticleEntity):
         The simulation scene this entity is part of.
     solver : Solver
         The PBD solver instance managing this entity.
-    material : Material
-        Material model defining physical properties such as density and compliance.
-    morph : Morph
-        Morph object specifying shape and initial transform (position and rotation).
-    surface : Surface
-        Surface or texture representation.
+    desc : PBDMeshDescription
+        The description the entity is created from, holding its spec, its surface, its mesh and its constraints.
     particle_size : float
         Target size for particle spacing.
     idx : int
@@ -35,208 +234,48 @@ class PBDTetEntity(ParticleEntity):
         Starting index of this entity's particles in the global particle buffer.
     edge_start : int
         Starting index of this entity's edges in the global edge buffer.
-    vvert_start : int
-        Starting index of this entity's visual vertices.
-    vface_start : int
-        Starting index of this entity's visual faces.
     """
 
     def __init__(
         self,
-        scene,
-        solver,
-        material,
-        morph,
-        surface,
-        particle_size,
-        idx,
-        particle_start,
-        edge_start,
-        vvert_start,
-        vface_start,
-    ):
-
-        super().__init__(
-            scene, solver, material, morph, surface, particle_size, idx, particle_start, vvert_start, vface_start
-        )
-
+        scene: "Scene",
+        solver: "PBDSolver",
+        desc: PBDMeshDescription,
+        particle_size: float,
+        idx: int,
+        particle_start: int,
+        edge_start: int,
+    ) -> None:
+        super().__init__(scene, solver, desc, particle_size, idx, particle_start)
         self._edge_start = edge_start
+        self._mesh = desc.mesh
+        self._mass = desc.mass
+        self._particle_mass = desc.mass / len(self._particles)
+        self._edges = desc.edges
+        self._edges_len0 = desc.edges_len0
 
-    def sample(self):
-        """
-        Sample and preprocess the mesh for the PBD tetrahedral entity.
-
-        Applies transformation from the morph, stores mesh vertices and faces,
-        and performs remeshing based on the particle size.
-        """
-        # We don't use ParticleEntity.sample() because we need to maintain the remeshed self._mesh as well
-        self._vmesh.apply_transform(gu.trans_quat_to_T(np.asarray(self._morph.pos), np.asarray(self._morph.quat)))
-        self._vverts = np.asarray(self._vmesh.verts, dtype=gs.np_float)
-        self._vfaces = np.asarray(self._vmesh.faces, dtype=gs.np_float)
-
-        self._mesh = self._vmesh.copy()
-        self._mesh.remesh(edge_len_abs=self.particle_size, fix=isinstance(self, PBD3DEntity))
-
-    def _add_to_solver_(self):
-        self._kernel_add_particles_edges_to_solver(
-            f=self._scene.sim.cur_substep_local,
+    def _add_particles_to_solver(self):
+        self._solver.add_particles(
+            self._particle_start,
+            is_active=True,
+            material_type=self._material_type,
+            mass=float(self._particle_mass),
+            rho0=0.0,
+            mu_s=self.material.static_friction,
+            mu_k=self.material.kinetic_friction,
+            air_resistance=self.material.air_resistance if isinstance(self.material, gs.materials.PBD.Cloth) else 0.0,
+            density_relaxation=0.0,
+            viscosity_relaxation=0.0,
             particles=self._particles,
-            edges=self._edges,
-            edges_len_rest=self._edges_len_rest,
-            mat_type=self._mat_type,
-            active=True,
         )
-
-    @ti.kernel
-    def _kernel_add_particles_edges_to_solver(
-        self,
-        f: ti.i32,
-        particles: ti.types.ndarray(),
-        edges: ti.types.ndarray(),
-        edges_len_rest: ti.types.ndarray(),
-        mat_type: ti.i32,
-        active: ti.i32,
-    ):
-        for i_p_ in range(self.n_particles):
-            i_p = i_p_ + self._particle_start
-            for j in ti.static(range(3)):
-                self.solver.particles_info[i_p].pos_rest[j] = particles[i_p_, j]
-            self.solver.particles_info[i_p].mat_type = mat_type
-            self.solver.particles_info[i_p].mass = self._particle_mass
-            self.solver.particles_info[i_p].mu_s = self.material.static_friction
-            self.solver.particles_info[i_p].mu_k = self.material.kinetic_friction
-
-        for i_p_, i_b in ti.ndrange(self.n_particles, self._sim._B):
-            i_p = i_p_ + self._particle_start
-            for j in ti.static(range(3)):
-                self.solver.particles[i_p, i_b].pos[j] = particles[i_p_, j]
-            self.solver.particles[i_p, i_b].vel = ti.Vector.zero(gs.ti_float, 3)
-            self.solver.particles[i_p, i_b].dpos = ti.Vector.zero(gs.ti_float, 3)
-            self.solver.particles[i_p, i_b].free = True
-
-            self.solver.particles_ng[i_p, i_b].active = ti.cast(active, gs.ti_bool)
-
-        for i_e_ in range(self.n_edges):
-            i_e = i_e_ + self._edge_start
-            self.solver.edges_info[i_e].stretch_compliance = self.material.stretch_compliance
-            self.solver.edges_info[i_e].stretch_relaxation = self.material.stretch_relaxation
-            self.solver.edges_info[i_e].len_rest = edges_len_rest[i_e_]
-            self.solver.edges_info[i_e].v1 = self._particle_start + edges[i_e_, 0]
-            self.solver.edges_info[i_e].v2 = self._particle_start + edges[i_e_, 1]
-
-    def process_input(self, in_backward=False):
-        """
-        Push position, velocity, and activation target states into the simulator.
-
-        Parameters
-        ----------
-        in_backward : bool, default=False
-            Whether the simulation is in the backward (gradient) pass.
-        """
-        # TODO: implement this
-        pass
-
-    # ------------------------------------------------------------------------------------
-    # ---------------------------------- io & control ------------------------------------
-    # ------------------------------------------------------------------------------------
-
-    @ti.kernel
-    def _kernel_get_particles(self, particles: ti.types.ndarray()):
-        for i_p, i_b in ti.ndrange(self.n_particles, self._sim._B):
-            for j in ti.static(range(3)):
-                particles[i_b, i_p, j] = self.solver.particles[i_p + self._particle_start, i_b].pos[j]
-
-    @gs.assert_built
-    def find_closest_particle(self, pos, b=0):
-        """
-        Find the index of the particle closest to a given position.
-
-        Parameters
-        ----------
-        pos : array-like
-            The target position to compare against.
-        b : int, optional
-            The environment index, by default 0.
-
-        Returns
-        -------
-        closest_idx : int
-            The index of the closest particle.
-        """
-        cur_particles = self.get_particles()[b]
-        distances = np.linalg.norm(cur_particles - np.array(pos), axis=1)
-        closest_idx = np.argmin(distances)
-        return closest_idx
-
-    @gs.assert_built
-    def fix_particle(self, particle_idx, i_b):
-        """
-        Fix a particle's position in the simulation.
-
-        Parameters
-        ----------
-        particle_idx : int
-            Index of the particle relative to this entity.
-        i_b : int
-            Environment index.
-
-        Returns
-        -------
-        None
-        """
-        self.solver.fix_particle(particle_idx + self._particle_start, i_b)
-
-    @gs.assert_built
-    def set_particle_position(self, particle_idx, pos):
-        """
-        Set the position of a specific particle.
-
-        Parameters
-        ----------
-        particle_idx : int
-            Index of the particle relative to this entity.
-        pos : array-like
-            Target position to assign.
-
-        Returns
-        -------
-        None
-        """
-        self.solver.set_particle_position(particle_idx + self._particle_start, pos)
-
-    @gs.assert_built
-    def set_particle_velocity(self, particle_idx, vel):
-        """
-        Set the velocity of a specific particle.
-
-        Parameters
-        ----------
-        particle_idx : int
-            Index of the particle relative to this entity.
-        vel : array-like
-            Target velocity to assign.
-
-        Returns
-        -------
-        None
-        """
-        self.solver.set_particle_velocity(particle_idx + self._particle_start, vel)
-
-    @gs.assert_built
-    def release_particle(self, particle_idx):
-        """
-        Release a fixed particle, allowing it to move freely.
-
-        Parameters
-        ----------
-        particle_idx : int
-            Index of the particle relative to this entity.
-
-        Returns
-        -------
-        None
-        """
-        self.solver.release_particle(particle_idx + self._particle_start)
+        self._solver.add_edges(
+            self._edge_start,
+            self._particle_start,
+            self.material.stretch_compliance,
+            self.material.stretch_relaxation,
+            self._edges,
+            self._edges_len0,
+        )
 
     # ------------------------------------------------------------------------------------
     # ----------------------------------- properties -------------------------------------
@@ -258,7 +297,7 @@ class PBDTetEntity(ParticleEntity):
         return len(self._edges)
 
 
-@ti.data_oriented
+@qd.data_oriented
 class PBD2DEntity(PBDTetEntity):
     """
     PBD entity represented by a 2D mesh.
@@ -269,12 +308,8 @@ class PBD2DEntity(PBDTetEntity):
         The simulation scene this entity is part of.
     solver : Solver
         The PBD solver instance managing this entity.
-    material : Material
-        Material model defining physical properties such as density and compliance.
-    morph : Morph
-        Morph object specifying shape and initial transform (position and rotation).
-    surface : Surface
-        Surface or texture representation.
+    desc : PBDClothDescription
+        The description the entity is created from, holding its spec, its surface, its mesh and its constraints.
     particle_size : float
         Target size for particle spacing.
     idx : int
@@ -285,109 +320,37 @@ class PBD2DEntity(PBDTetEntity):
         Starting index of this entity's edges in the global edge buffer.
     inner_edge_start: int
         Starting index of this entity's inner edges in the global buffer.
-    vvert_start : int
-        Starting index of this entity's visual vertices.
-    vface_start : int
-        Starting index of this entity's visual faces.
     """
+
+    _description_cls = PBDClothDescription
 
     def __init__(
         self,
-        scene,
-        solver,
-        material,
-        morph,
-        surface,
-        particle_size,
-        idx,
-        particle_start,
-        edge_start,
-        inner_edge_start,
-        vvert_start,
-        vface_start,
-    ):
-        super().__init__(
-            scene,
-            solver,
-            material,
-            morph,
-            surface,
-            particle_size,
-            idx,
-            particle_start,
-            edge_start,
-            vvert_start,
-            vface_start,
-        )
-
+        scene: "Scene",
+        solver: "PBDSolver",
+        desc: PBDClothDescription,
+        particle_size: float,
+        idx: int,
+        particle_start: int,
+        edge_start: int,
+        inner_edge_start: int,
+    ) -> None:
+        super().__init__(scene, solver, desc, particle_size, idx, particle_start, edge_start)
         self._inner_edge_start = inner_edge_start
-        self._mat_type = self.solver.MATS.CLOTH
+        self._inner_edges = desc.inner_edges
+        self._inner_edges_len0 = desc.inner_edges_len0
+        self._material_type = int(self.solver.MATERIAL.CLOTH)
 
-    def sample(self):
-        """Sample and preprocess the 2D mesh for the PBD cloth-like entity."""
-        super().sample()
-
-        if self._vmesh.area < 1e-6:
-            gs.raise_exception("Input mesh has zero surface area.")
-        self._mass = self._vmesh.area * self.material.rho
-
-        self._particles = np.asarray(self._mesh.verts, dtype=gs.np_float)
-        self._edges = np.asarray(self._mesh.get_unique_edges(), dtype=gs.np_int)
-
-        self._particle_mass = self._mass / len(self._particles)
-
-        # Inner edges are two diagonal edges of each quadrilateral formed by adjacent face pairs
-        adjacency, inner_edges = trimesh.graph.face_adjacency(mesh=self._mesh.trimesh, return_edges=True)
-        v3 = np.sum(self._mesh.faces[adjacency[:, 0]], axis=1) - inner_edges[:, 0] - inner_edges[:, 1]
-        v4 = np.sum(self._mesh.faces[adjacency[:, 1]], axis=1) - inner_edges[:, 0] - inner_edges[:, 1]
-        self._inner_edges = np.stack([inner_edges[:, 0], inner_edges[:, 1], v3, v4], axis=1, dtype=gs.np_int)
-
-        self._edges_len_rest = np.linalg.norm(
-            self._particles[self._edges[:, 0]] - self._particles[self._edges[:, 1]], axis=1
+    def _add_particles_to_solver(self):
+        super()._add_particles_to_solver()
+        self._solver.add_inner_edges(
+            self._inner_edge_start,
+            self._particle_start,
+            self.material.bending_compliance,
+            self.material.bending_relaxation,
+            self._inner_edges,
+            self._inner_edges_len0,
         )
-        self._inner_edges_len_rest = np.linalg.norm(
-            self._particles[self._inner_edges[:, 2]] - self._particles[self._inner_edges[:, 3]], axis=1
-        )
-        self._n_particles = len(self._particles)
-
-    def _add_to_solver_(self):
-        super()._add_to_solver_()
-
-        self._kernel_add_particles_air_resistance_to_solver(
-            f=self._scene.sim.cur_substep_local,
-        )
-
-        self._kernel_add_inner_edges_to_solver(
-            f=self._scene.sim.cur_substep_local,
-            inner_edges=self._inner_edges,
-            inner_edges_len_rest=self._inner_edges_len_rest,
-        )
-
-    @ti.kernel
-    def _kernel_add_particles_air_resistance_to_solver(
-        self,
-        f: ti.i32,
-    ):
-        for i_p_ in range(self.n_particles):
-            i_p = i_p_ + self._particle_start
-            self.solver.particles_info[i_p].air_resistance = self.material.air_resistance
-
-    @ti.kernel
-    def _kernel_add_inner_edges_to_solver(
-        self,
-        f: ti.i32,
-        inner_edges: ti.types.ndarray(),
-        inner_edges_len_rest: ti.types.ndarray(),
-    ):
-        for i_ie_ in range(self.n_inner_edges):
-            i_ie = i_ie_ + self._inner_edge_start
-            self.solver.inner_edges_info[i_ie].bending_compliance = self.material.bending_compliance
-            self.solver.inner_edges_info[i_ie].bending_relaxation = self.material.bending_relaxation
-            self.solver.inner_edges_info[i_ie].len_rest = inner_edges_len_rest[i_ie_]
-            self.solver.inner_edges_info[i_ie].v1 = self._particle_start + inner_edges[i_ie_, 0]
-            self.solver.inner_edges_info[i_ie].v2 = self._particle_start + inner_edges[i_ie_, 1]
-            self.solver.inner_edges_info[i_ie].v3 = self._particle_start + inner_edges[i_ie_, 2]
-            self.solver.inner_edges_info[i_ie].v4 = self._particle_start + inner_edges[i_ie_, 3]
 
     @property
     def n_inner_edges(self):
@@ -395,7 +358,7 @@ class PBD2DEntity(PBDTetEntity):
         return len(self._inner_edges)
 
 
-@ti.data_oriented
+@qd.data_oriented
 class PBD3DEntity(PBDTetEntity):
     """
     PBD entity represented by a 3D mesh.
@@ -406,12 +369,8 @@ class PBD3DEntity(PBDTetEntity):
         The simulation scene this entity is part of.
     solver : Solver
         The PBD solver instance managing this entity.
-    material : Material
-        Material model defining physical properties such as density and compliance.
-    morph : Morph
-        Morph object specifying shape and initial transform (position and rotation).
-    surface : Surface
-        Surface or texture representation.
+    desc : PBDElasticDescription
+        The description the entity is created from, holding its spec, its surface, its mesh and its constraints.
     particle_size : float
         Target size for particle spacing.
     idx : int
@@ -422,96 +381,37 @@ class PBD3DEntity(PBDTetEntity):
         Starting index of this entity's edges in the global edge buffer.
     elem_start: int
         Starting index of this entity's element in the global buffer.
-    vvert_start : int
-        Starting index of this entity's visual vertices.
-    vface_start : int
-        Starting index of this entity's visual faces.
     """
+
+    _description_cls = PBDElasticDescription
 
     def __init__(
         self,
-        scene,
-        solver,
-        material,
-        morph,
-        surface,
-        particle_size,
-        idx,
-        particle_start,
-        edge_start,
-        elem_start,
-        vvert_start,
-        vface_start,
-    ):
-        super().__init__(
-            scene,
-            solver,
-            material,
-            morph,
-            surface,
-            particle_size,
-            idx,
-            particle_start,
-            edge_start,
-            vvert_start,
-            vface_start,
-        )
-
+        scene: "Scene",
+        solver: "PBDSolver",
+        desc: PBDElasticDescription,
+        particle_size: float,
+        idx: int,
+        particle_start: int,
+        edge_start: int,
+        elem_start: int,
+    ) -> None:
+        super().__init__(scene, solver, desc, particle_size, idx, particle_start, edge_start)
         self._elem_start = elem_start
+        self._elems = desc.elems
+        self._elems_vol0 = desc.elems_vol0
+        self._material_type = int(self.solver.MATERIAL.ELASTIC)
 
-        self._mat_type = self.solver.MATS.ELASTIC
-
-    def sample(self):
-        super().sample()
-
-        if self._vmesh.volume < 1e-6:
-            gs.raise_exception("Input mesh has zero volume.")
-        self._mass = self._vmesh.volume * self.material.rho
-
-        tet_cfg = mu.generate_tetgen_config_from_morph(self.morph)
-        particles, elems = self._mesh.tetrahedralize(tet_cfg)
-        self._particles = particles.astype(gs.np_float, copy=False)
-        self._elems = elems.astype(gs.np_int, copy=False)
-        self._edges = np.array(
-            list(
-                set(
-                    tuple(sorted((self._elems[i, j], self._elems[i, k])))
-                    for i in range(len(self._elems))
-                    for j in range(4)
-                    for k in range(j + 1, 4)
-                )
-            ),
-            dtype=gs.np_int,
+    def _add_particles_to_solver(self):
+        super()._add_particles_to_solver()
+        self._solver.add_elems(
+            self._elem_start,
+            self._particle_start,
+            self.material.volume_compliance,
+            self.material.volume_relaxation,
+            self._elems,
+            self._elems_vol0,
         )
-        self._particle_mass = self._mass / len(self._particles)
-
-        self._edges_len_rest = np.linalg.norm(
-            self._particles[self._edges[:, 0]] - self._particles[self._edges[:, 1]], axis=1
-        )
-        self._elems_vol_rest = (
-            np.linalg.det(self._particles[self._elems[:, 1:]] - self._particles[self._elems[:, :1]]) / 6.0
-        )
-        self._n_particles = len(self._particles)
-
-    def _add_to_solver_(self):
-        super()._add_to_solver_()
-        self._kernel_add_elems_to_solver(elems=self._elems, elems_vol_rest=self._elems_vol_rest)
-
-    @ti.kernel
-    def _kernel_add_elems_to_solver(
-        self,
-        elems: ti.types.ndarray(),
-        elems_vol_rest: ti.types.ndarray(),
-    ):
-        for i_el_ in range(self.n_elems):
-            i_el = i_el_ + self._elem_start
-            self.solver.elems_info[i_el].volume_compliance = self.material.volume_compliance
-            self.solver.elems_info[i_el].volume_relaxation = self.material.volume_relaxation
-            self.solver.elems_info[i_el].vol_rest = elems_vol_rest[i_el_]
-            self.solver.elems_info[i_el].v1 = self._particle_start + elems[i_el_, 0]
-            self.solver.elems_info[i_el].v2 = self._particle_start + elems[i_el_, 1]
-            self.solver.elems_info[i_el].v3 = self._particle_start + elems[i_el_, 2]
-            self.solver.elems_info[i_el].v4 = self._particle_start + elems[i_el_, 3]
 
     @property
     def n_elems(self):
@@ -529,8 +429,8 @@ class PBD3DEntity(PBDTetEntity):
         return self._elem_start + self.n_elems
 
 
-@ti.data_oriented
-class PBDParticleEntity(ParticleEntity):
+@qd.data_oriented
+class PBDParticleEntity(PBDBaseEntity):
     """
     PBD entity represented solely by particles.
 
@@ -540,12 +440,8 @@ class PBDParticleEntity(ParticleEntity):
         The simulation scene this entity is part of.
     solver : Solver
         The PBD solver instance managing this entity.
-    material : Material
-        Material model defining physical properties such as density and compliance.
-    morph : Morph
-        Morph object specifying shape and initial transform (position and rotation).
-    surface : Surface
-        Surface or texture representation.
+    desc : PBDEntityDescription
+        The description the entity is created from, holding its spec, its surface and its particles.
     particle_size : float
         Target size for particle spacing.
     idx : int
@@ -554,62 +450,33 @@ class PBDParticleEntity(ParticleEntity):
         Starting index of this entity's particles in the global particle buffer.
     """
 
-    def __init__(self, scene, solver, material, morph, surface, particle_size, idx, particle_start):
-        super().__init__(
-            scene, solver, material, morph, surface, particle_size, idx, particle_start, need_skinning=False
-        )
+    _description_cls = PBDEntityDescription
 
-    def process_input(self, in_backward=False):
-        """
-        Push position, velocity, and activation target states into the simulator.
-
-        Parameters
-        ----------
-        in_backward : bool, default=False
-            Whether the simulation is in the backward (gradient) pass.
-        """
-        # TODO: implement this
-        pass
-
-    def _add_to_solver_(self):
-        self._kernel_add_particles_to_solver(
-            f=self._sim.cur_substep_local,
-            particles=self._particles,
-            rho=self._material.rho,
-            mat_type=self.solver.MATS.LIQUID,
-            active=self.active,
-        )
-
-    @ti.kernel
-    def _kernel_add_particles_to_solver(
+    def __init__(
         self,
-        f: ti.i32,
-        particles: ti.types.ndarray(),
-        rho: ti.float32,
-        mat_type: ti.i32,
-        active: ti.i32,
-    ):
-        for i_p_ in range(self._n_particles):
-            i_p = i_p_ + self._particle_start
-            for j in ti.static(range(3)):
-                self.solver.particles_info[i_p].pos_rest[j] = particles[i_p_, j]
+        scene: "Scene",
+        solver: "PBDSolver",
+        desc: PBDEntityDescription,
+        particle_size: float,
+        idx: int,
+        particle_start: int,
+    ) -> None:
+        super().__init__(scene, solver, desc, particle_size, idx, particle_start, need_skinning=False)
 
-            self.solver.particles_info[i_p].mat_type = mat_type
-            self.solver.particles_info[i_p].mass = rho
-            self.solver.particles_info[i_p].rho_rest = rho
-
-            self.solver.particles_info[i_p].density_relaxation = self.material.density_relaxation
-            self.solver.particles_info[i_p].viscosity_relaxation = self.material.viscosity_relaxation
-
-        for i_p_, i_b in ti.ndrange(self.n_particles, self._sim._B):
-            i_p = i_p_ + self._particle_start
-            for j in ti.static(range(3)):
-                self.solver.particles[i_p, i_b].pos[j] = particles[i_p_, j]
-            self.solver.particles[i_p, i_b].vel = ti.Vector.zero(gs.ti_float, 3)
-            self.solver.particles[i_p, i_b].dpos = ti.Vector.zero(gs.ti_float, 3)
-            self.solver.particles[i_p, i_b].free = True
-
-            self.solver.particles_ng[i_p, i_b].active = active
+    def _add_particles_to_solver(self):
+        self._solver.add_particles(
+            self._particle_start,
+            is_active=self.active,
+            material_type=int(self._solver.MATERIAL.LIQUID),
+            mass=self.material.rho,
+            rho0=self.material.rho,
+            mu_s=0.0,
+            mu_k=0.0,
+            air_resistance=0.0,
+            density_relaxation=self.material.density_relaxation,
+            viscosity_relaxation=self.material.viscosity_relaxation,
+            particles=self._particles,
+        )
 
     @property
     def n_fluid_particles(self):
@@ -617,8 +484,8 @@ class PBDParticleEntity(ParticleEntity):
         return self.n_particles
 
 
-@ti.data_oriented
-class PBDFreeParticleEntity(ParticleEntity):
+@qd.data_oriented
+class PBDFreeParticleEntity(PBDBaseEntity):
     """
     PBD-based entity represented by non-physics particles
 
@@ -628,12 +495,8 @@ class PBDFreeParticleEntity(ParticleEntity):
         The simulation scene this entity is part of.
     solver : Solver
         The PBD solver instance managing this entity.
-    material : Material
-        Material model defining physical properties such as density and compliance.
-    morph : Morph
-        Morph object specifying shape and initial transform (position and rotation).
-    surface : Surface
-        Surface or texture representation.
+    desc : PBDEntityDescription
+        The description the entity is created from, holding its spec, its surface and its particles.
     particle_size : float
         Target size for particle spacing.
     idx : int
@@ -642,56 +505,30 @@ class PBDFreeParticleEntity(ParticleEntity):
         Starting index of this entity's particles in the global particle buffer.
     """
 
-    def __init__(self, scene, solver, material, morph, surface, particle_size, idx, particle_start):
-        super().__init__(
-            scene, solver, material, morph, surface, particle_size, idx, particle_start, need_skinning=False
-        )
+    _description_cls = PBDEntityDescription
 
-    def process_input(self, in_backward=False):
-        """
-        Push position, velocity, and activation target states into the simulator.
-
-        Parameters
-        ----------
-        in_backward : bool, default=False
-            Whether the simulation is in the backward (gradient) pass.
-        """
-        # TODO: implement this
-        pass
-
-    def _add_to_solver_(self):
-        self._kernel_add_particles_to_solver(
-            f=self._sim.cur_substep_local,
-            particles=self._particles,
-            rho=self._material.rho,
-            mat_type=self.solver.MATS.PARTICLE,
-            active=self.active,
-        )
-
-    @ti.kernel
-    def _kernel_add_particles_to_solver(
+    def __init__(
         self,
-        f: ti.i32,
-        particles: ti.types.ndarray(),
-        rho: ti.float32,
-        mat_type: ti.i32,
-        active: ti.i32,
-    ):
-        for i_p_ in range(self.n_particles):
-            i_p = i_p_ + self._particle_start
-            for j in ti.static(range(3)):
-                self.solver.particles_info[i_p].pos_rest[j] = particles[i_p_, j]
+        scene: "Scene",
+        solver: "PBDSolver",
+        desc: PBDEntityDescription,
+        particle_size: float,
+        idx: int,
+        particle_start: int,
+    ) -> None:
+        super().__init__(scene, solver, desc, particle_size, idx, particle_start, need_skinning=False)
 
-            self.solver.particles_info[i_p].mat_type = mat_type
-            self.solver.particles_info[i_p].mass = rho
-            self.solver.particles_info[i_p].rho_rest = rho
-
-        for i_p_, i_b in ti.ndrange(self.n_particles, self._sim._B):
-            i_p = i_p_ + self._particle_start
-            for j in ti.static(range(3)):
-                self.solver.particles[i_p, i_b].pos[j] = particles[i_p_, j]
-            self.solver.particles[i_p, i_b].vel = ti.Vector.zero(gs.ti_float, 3)
-            self.solver.particles[i_p, i_b].dpos = ti.Vector.zero(gs.ti_float, 3)
-            self.solver.particles[i_p, i_b].free = True
-
-            self.solver.particles_ng[i_p, i_b].active = active
+    def _add_particles_to_solver(self):
+        self._solver.add_particles(
+            self._particle_start,
+            is_active=self.active,
+            material_type=int(self._solver.MATERIAL.PARTICLE),
+            mass=self.material.rho,
+            rho0=self.material.rho,
+            mu_s=0.0,
+            mu_k=0.0,
+            air_resistance=0.0,
+            density_relaxation=0.0,
+            viscosity_relaxation=0.0,
+            particles=self._particles,
+        )

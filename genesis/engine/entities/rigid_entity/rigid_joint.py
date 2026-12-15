@@ -1,46 +1,23 @@
-import gstaichi as ti
+import numpy as np
 import torch
 
 import genesis as gs
 import genesis.utils.geom as gu
-from genesis.utils.misc import DeprecationError
+from genesis.engine.entities.rigid_entity.rigid_link import RigidLink
 from genesis.repr_base import RBC
+from genesis.typing import FArrayType
+from genesis.utils.misc import BuildableMixin, DeprecationError, tensor_to_array
+
+from .description import RigidJointDescription
 
 
-@ti.data_oriented
-class RigidJoint(RBC):
+class RigidJoint(BuildableMixin, RBC):
     """
     Joint class for rigid body entities. Each RigidLink is connected to its parent link via a RigidJoint.
     """
 
-    def __init__(
-        self,
-        entity,
-        name,
-        idx,
-        link_idx,
-        q_start,
-        dof_start,
-        n_qs,
-        n_dofs,
-        type,
-        pos,
-        quat,
-        init_qpos,
-        sol_params,
-        dofs_motion_ang,
-        dofs_motion_vel,
-        dofs_limit,
-        dofs_invweight,
-        dofs_frictionloss,
-        dofs_stiffness,
-        dofs_damping,
-        dofs_armature,
-        dofs_kp,
-        dofs_kv,
-        dofs_force_range,
-    ):
-        self._name = name
+    def __init__(self, entity, idx, link_idx, q_start, dof_start, desc: RigidJointDescription):
+        self.desc: RigidJointDescription = desc
         self._entity = entity
         self._solver = entity.solver
 
@@ -49,25 +26,29 @@ class RigidJoint(RBC):
         self._link_idx = link_idx
         self._q_start = q_start
         self._dof_start = dof_start
-        self._n_qs = n_qs
-        self._n_dofs = n_dofs
-        self._type = type
-        self._pos = pos
-        self._quat = quat
-        self._init_qpos = init_qpos
-        self._sol_params = sol_params
 
-        self._dofs_motion_ang = dofs_motion_ang
-        self._dofs_motion_vel = dofs_motion_vel
-        self._dofs_limit = dofs_limit
-        self._dofs_invweight = dofs_invweight
-        self._dofs_frictionloss = dofs_frictionloss
-        self._dofs_stiffness = dofs_stiffness
-        self._dofs_damping = dofs_damping
-        self._dofs_armature = dofs_armature
-        self._dofs_kp = dofs_kp
-        self._dofs_kv = dofs_kv
-        self._dofs_force_range = dofs_force_range
+    def __getattr__(self, name):
+        # Must be implemented to throw deprecation warnings when accessing old properties, ignoring introspection
+        for name_old, name_new in (
+            ("dof_idx", "dofs_idx"),
+            ("dof_idx_local", "dofs_idx_local"),
+            ("q_idx", "qs_idx"),
+            ("q_idx_local", "qs_idx_local"),
+        ):
+            if name == name_old:
+                gs.logger.warning(
+                    f"This property is deprecated and will be removed in future release. Please use '{name_new}' instead."
+                )
+                getter = getattr(self, f"_{name_old}")
+                return getter()
+        raise AttributeError
+
+    @gs.assert_unbuilt
+    def _build(self) -> None:
+        self._is_built = True
+
+    def _destroy(self) -> None:
+        self._is_built = False
 
     # ------------------------------------------------------------------------------------
     # -------------------------------- real-time state -----------------------------------
@@ -101,18 +82,7 @@ class RigidJoint(RBC):
         generalized coordinates corresponding to this joint (and all its ancestors in the kinematic tree). Physically,
         the anchor point is the "output" of the joint transmission, on which the child body is welded.
         """
-        tensor = torch.empty(self._solver._batch_shape(3, True), dtype=gs.tc_float, device=gs.device)
-        self._kernel_get_anchor_pos(tensor)
-        if self._solver.n_envs == 0:
-            tensor = tensor.squeeze(0)
-        return tensor
-
-    @ti.kernel
-    def _kernel_get_anchor_pos(self, tensor: ti.types.ndarray()):
-        for i_b in range(self._solver._B):
-            xpos = self._solver.joints_state.xanchor[self._idx, i_b]
-            for i in ti.static(range(3)):
-                tensor[i_b, i] = xpos[i]
+        return self._solver.get_joints_anchor_pos(self._idx)[..., 0, :]
 
     @gs.assert_built
     def get_anchor_axis(self):
@@ -121,36 +91,21 @@ class RigidJoint(RBC):
 
         See `RigidJoint.get_anchor_pos` documentation for details about the notion on anchor point.
         """
-        tensor = torch.empty(self._solver._batch_shape(3, True), dtype=gs.tc_float, device=gs.device)
-        self._kernel_get_anchor_axis(tensor)
-        if self._solver.n_envs == 0:
-            tensor = tensor.squeeze(0)
-        return tensor
+        return self._solver.get_joints_anchor_axis(self._idx)[..., 0, :]
 
-    @ti.kernel
-    def _kernel_get_anchor_axis(self, tensor: ti.types.ndarray()):
-        for i_b in range(self._solver._B):
-            xaxis = self._solver.joints_state.xaxis[self._idx, i_b]
-            for i in ti.static(range(3)):
-                tensor[i_b, i] = xaxis[i]
-
-    def set_sol_params(self, sol_params):
+    @gs.assert_built
+    def set_sol_params(self, sol_params: "FArrayType | torch.Tensor") -> None:
         """
         Set the solver parameters of this joint.
         """
-        if self.is_built:
-            self._solver.set_sol_params(sol_params[..., None, :], joints_idx=self._idx, envs_idx=None, unsafe=False)
-        else:
-            self._sol_params = sol_params
+        self._solver.set_sol_params(sol_params, joints_idx=self._idx, envs_idx=None)
 
-    @property
-    def sol_params(self):
+    @gs.assert_built
+    def get_sol_params(self):
         """
-        Retruns the solver parameters of the joint.
+        Get the solver parameters the simulation is currently using for this joint.
         """
-        if self.is_built:
-            return self._solver.get_sol_params(joints_idx=self._idx, envs_idx=None, unsafe=True)[..., 0, :]
-        return self._sol_params
+        return self._solver.get_sol_params(joints_idx=self._idx, envs_idx=None)[..., 0, :]
 
     # ------------------------------------------------------------------------------------
     # ----------------------------------- properties -------------------------------------
@@ -168,7 +123,7 @@ class RigidJoint(RBC):
         """
         Returns the name of the joint.
         """
-        return self._name
+        return self.desc.name
 
     @property
     def entity(self):
@@ -210,42 +165,42 @@ class RigidJoint(RBC):
         """
         Returns the initial joint position.
         """
-        return self._init_qpos
+        return self.desc.init_qpos
 
     @property
     def n_qs(self):
         """
         Returns the number of `q` (generalized coordinate) variables that the joint has.
         """
-        return self._n_qs
+        return self.desc.n_qs
 
     @property
     def n_dofs(self):
         """
         Returns the number of dofs that the joint has.
         """
-        return self._n_dofs
+        return self.desc.n_dofs
 
     @property
     def type(self):
         """
         Returns the type of the joint.
         """
-        return self._type
+        return self.desc.type
 
     @property
     def pos(self):
         """
         Returns the initial position of the joint in the world frame.
         """
-        return self._pos
+        return self.desc.pos
 
     @property
     def quat(self):
         """
         Returns the initial quaternion of the joint in the world frame.
         """
-        return self._quat
+        return self.desc.quat
 
     @property
     def q_start(self):
@@ -266,26 +221,22 @@ class RigidJoint(RBC):
         """
         Returns the ending index of the `q` variables of the joint in the rigid solver.
         """
-        return self._n_qs + self.q_start
+        return self.desc.n_qs + self.q_start
 
     @property
     def dof_end(self):
         """
         Returns the ending index of the dofs of the joint in the rigid solver.
         """
-        return self._n_dofs + self.dof_start
+        return self.desc.n_dofs + self.dof_start
 
-    @property
-    def dof_idx(self):
+    def _dof_idx(self):
         """
         Returns all the Degrees' of Freedom (DoF) indices of the joint in the rigid solver.
 
         This property either returns a list, an integer, or None depending on whether the joint has multiple DoFs, a
         single one, or none, respectively.
         """
-        gs.logger.warning(
-            "This property is deprecated and will be removed in future release. Please use 'dofs_idx' instead."
-        )
         if self.n_dofs == 1:
             return self.dof_start
         if self.n_dofs == 0:
@@ -299,17 +250,13 @@ class RigidJoint(RBC):
         """
         return list(range(self.dof_start, self.dof_end))
 
-    @property
-    def dof_idx_local(self):
+    def _dof_idx_local(self):
         """
         Returns the local dof index of the joint in the entity.
 
         This property either returns a list, an integer, or None depending on whether the joint has multiple DoFs, a
         single one, or none, respectively.
         """
-        gs.logger.warning(
-            "This property is deprecated and will be removed in future release. Please use 'dofs_idx_local' instead."
-        )
         if self.n_dofs == 1:
             return self.dof_start - self._entity.dof_start
         if self.n_dofs == 0:
@@ -323,17 +270,13 @@ class RigidJoint(RBC):
         """
         return list(range(self.dof_start - self._entity.dof_start, self.dof_end - self._entity.dof_start))
 
-    @property
-    def q_idx(self):
+    def _q_idx(self):
         """
         Returns all the position indices of the joint in the rigid solver.
 
         This property either returns a list, an integer, or None depending on whether the joint has multiple position
         indices, a single one, or none, respectively.
         """
-        gs.logger.warning(
-            "This property is deprecated and will be removed in future release. Please use 'qs_idx' instead."
-        )
         if self.n_qs == 1:
             return self.q_start
         elif self.n_qs == 0:
@@ -348,14 +291,10 @@ class RigidJoint(RBC):
         """
         return list(range(self.q_start, self.q_end))
 
-    @property
-    def q_idx_local(self):
+    def _q_idx_local(self):
         """
         Returns all the local `q` indices of the joint in the entity.
         """
-        gs.logger.warning(
-            "This property is deprecated and will be removed in future release. Please use 'qs_idx_local' instead."
-        )
         if self.n_qs == 1:
             return self.q_start - self._entity.q_start
         elif self.n_qs == 0:
@@ -371,86 +310,93 @@ class RigidJoint(RBC):
         return list(range(self.q_start - self._entity.q_start, self.q_end - self._entity.q_start))
 
     @property
-    def dofs_motion_ang(self):
-        return self._dofs_motion_ang
+    def dofs_length(self):
+        """
+        Returns the characteristic length of each dof, used to put dof velocities on a common linear (m/s) scale.
+        Shape is (n_dofs,), or (n_dofs, n_envs) for a heterogeneous entity whose variants differ per environment.
 
-    @property
-    def dofs_motion_vel(self):
-        return self._dofs_motion_vel
+        A translational dof has length 1, so its velocity is already a linear speed. A rotational dof has the swept
+        radius of the link as its length, so that multiplying it by an angular velocity gives the linear surface speed
+        that rotation produces; this makes a single velocity tolerance meaningful across mixed dofs (e.g. for
+        hibernation). By default the radius is per-axis: the largest perpendicular distance from that dof's own
+        rotation axis (through the joint anchor) to the geometry. With MuJoCo compatibility it is instead MuJoCo's
+        dof_length: a single bounding-sphere radius about the link COM, shared by every rotational dof. For a
+        heterogeneous entity each variant's geoms are active in their own environments, so the radius is per env.
+        """
+        n_dofs = self.n_dofs
+        has_heterogeneous_entities = self._solver._has_heterogeneous_entities
+        n_envs = self._solver.n_envs_
+        shape = (n_dofs, n_envs) if has_heterogeneous_entities else (n_dofs,)
+        dofs_length = np.ones(shape, dtype=gs.np_float)
+        if n_dofs == 0:
+            return dofs_length
 
-    @property
-    def dofs_limit(self):
-        """
-        Returns the range limit of the dofs of the joint.
-        """
-        return self._dofs_limit
+        # A kinematic/avatar link has no collision geometry to size against.
+        if not isinstance(self.link, RigidLink):
+            return dofs_length
 
-    @property
-    def dofs_invweight(self):
-        """
-        Returns the invweight of the dofs of the joint.
-        """
-        return self._dofs_invweight
+        geoms = self.link.geoms
+        if not geoms:
+            return dofs_length
 
-    @property
-    def dofs_frictionloss(self):
-        """
-        Returns the frictionloss of the dofs of the joint.
-        """
-        return self._dofs_frictionloss
+        # Reduce a per-geom radius to the link radius: one value, or one per env (maxing over the geoms active in each
+        # env, which for a heterogeneous entity are only its own variant's).
+        geoms_active_envs_mask = [
+            None if geom.active_envs_mask is None else tensor_to_array(geom.active_envs_mask) for geom in geoms
+        ]
 
-    @property
-    def dofs_stiffness(self):
-        """
-        Returns the stiffness of the dofs of the joint.
-        """
-        return self._dofs_stiffness
+        def link_radius(geoms_radius):
+            if not has_heterogeneous_entities:
+                return max(geoms_radius)
+            radius = np.zeros(n_envs, dtype=gs.np_float)
+            for geom_radius, active_envs_mask in zip(geoms_radius, geoms_active_envs_mask):
+                if active_envs_mask is None:
+                    radius = np.maximum(radius, geom_radius)
+                else:
+                    radius[active_envs_mask] = np.maximum(radius[active_envs_mask], geom_radius)
+            return radius
 
-    @property
-    def dofs_damping(self):
-        """
-        Returns the damping of the dofs of the joint.
-        """
-        return self._dofs_damping
-
-    @property
-    def dofs_armature(self):
-        """
-        Returns the armature of the dofs of the joint.
-        """
-        return self._dofs_armature
-
-    @property
-    def dofs_kp(self):
-        """
-        Returns the kp (positional gain) of the dofs of the joint.
-        """
-        return self._dofs_kp
-
-    @property
-    def dofs_kv(self):
-        """
-        Returns the kv (velocity gain) of the dofs of the joint.
-        """
-        return self._dofs_kv
-
-    @property
-    def dofs_force_range(self):
-        """
-        Returns the force range of the dofs of the joint.
-        """
-        return self._dofs_force_range
-
-    @property
-    def is_built(self):
-        """
-        Returns whether the entity the joint belongs to is built.
-        """
-        return self.entity.is_built
+        if self._solver._enable_mujoco_compatibility:
+            # MuJoCo's dof_length: one link radius shared by every rotational dof, the largest geom bounding radius
+            # plus its COM-to-geom-origin distance.
+            com = self.link.desc.inertial_pos
+            geoms_radius = [
+                np.linalg.norm(geom.init_verts, axis=1).max() + np.linalg.norm(com - geom.init_pos) for geom in geoms
+            ]
+            radius = link_radius(geoms_radius)
+            for i_d in range(n_dofs):
+                if np.linalg.norm(self.desc.dofs_motion_ang[i_d]) >= gs.EPS:  # rotational dof
+                    dofs_length[i_d] = radius
+        else:
+            # Per rotational dof, the largest perpendicular distance from its rotation axis (through the joint anchor)
+            # to the geometry. Tighter than one shared sphere, and correct for an offset hinge (where the link rotates
+            # about one end rather than its COM).
+            geoms_joint_desc = [self.desc] * len(geoms)
+            if self.link._variant_geom_ranges is not None:
+                i_l_, i_j_ = self.link.idx - self._entity.link_start, self.idx - self.link.joint_start
+                for i_variant, (geom_start, geom_end) in enumerate(self.link._variant_geom_ranges[1:], start=1):
+                    variant_joint_desc = self._entity.desc.variants[i_variant].links[i_l_].joints[i_j_]
+                    for i_g_, geom in enumerate(geoms):
+                        if geom_start <= geom.idx < geom_end:
+                            geoms_joint_desc[i_g_] = variant_joint_desc
+            # The vertices of each geom in the link frame, relative to the anchor of the joint
+            geoms_verts = [
+                gu.transform_by_trans_quat(geom.init_verts, geom.init_pos, geom.init_quat) - j_desc.pos
+                for geom, j_desc in zip(geoms, geoms_joint_desc)
+            ]
+            for i_d in range(n_dofs):
+                if np.linalg.norm(self.desc.dofs_motion_ang[i_d]) < gs.EPS:
+                    continue  # translational dof, length stays 1
+                geoms_radius = []
+                for geom_verts, j_desc in zip(geoms_verts, geoms_joint_desc):
+                    axis = j_desc.dofs_motion_ang[i_d] / np.linalg.norm(j_desc.dofs_motion_ang[i_d])
+                    geoms_radius.append(np.linalg.norm(geom_verts - np.outer(geom_verts @ axis, axis), axis=1).max())
+                dofs_length[i_d] = link_radius(geoms_radius)
+        return dofs_length
 
     # ------------------------------------------------------------------------------------
     # -------------------------------------- repr ----------------------------------------
     # ------------------------------------------------------------------------------------
 
     def _repr_brief(self):
-        return f"{(self._repr_type())}: {self._uid}, name: '{self._name}', idx: {self._idx}, type: {self._type}"
+        return f"{(self.__repr_name__())}: {self._uid}, name: '{self.name}', idx: {self._idx}, type: {self.type}"

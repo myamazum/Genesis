@@ -1,11 +1,12 @@
-import numpy as np
-import gstaichi as ti
+from typing import TYPE_CHECKING
 
 from ..base import Material
 
+if TYPE_CHECKING:
+    from genesis.engine.entities.base_entity import Entity
 
-@ti.data_oriented
-class Base(Material):
+
+class Base[EntityT: "Entity"](Material[EntityT]):
     """
     The base class of PBD materials.
 
@@ -13,6 +14,3 @@ class Base(Material):
     ----
     This class should *not* be instantiated directly.
     """
-
-    def __init__(self):
-        super().__init__()

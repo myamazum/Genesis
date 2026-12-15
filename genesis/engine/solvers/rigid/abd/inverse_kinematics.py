@@ -1,0 +1,832 @@
+"""
+Inverse kinematics for rigid body entities.
+
+This module contains the inverse kinematics kernel for computing joint configurations
+that achieve desired end-effector poses.
+"""
+
+import quadrants as qd
+
+import genesis as gs
+import genesis.utils.geom as gu
+from genesis.engine.solvers.rigid.abd.forward_kinematics import func_forward_kinematics_root
+from genesis.engine.solvers.rigid.data import (
+    ENTITY_DOFS,
+    ENTITY_JOINTS,
+    ENTITY_LINKS,
+    ENTITY_QS,
+    DynInfo,
+    DynState,
+    RigidInfo,
+)
+from genesis.utils.data import ENVS, Data, DataKind, Size, eoa, field
+from genesis.utils.misc import qd_isfinite
+
+
+# The cap of inverse-kinematics targets
+IK_TARGETS = Size("ik_targets")
+# The pose residuals of the targets stacked, six per target
+IK_ERRS = 6 * IK_TARGETS
+# The rows of the damped normal matrix, the smaller of the error and dof spaces (see func_inverse_kinematics)
+IK_NORMAL = Size("ik_normal")
+
+
+class IKState(Data, kind=DataKind.SCRATCH):
+    """Damped-least-squares inverse-kinematics scratch, one column per environment or per restart of the planner."""
+
+    # Spatial Jacobian of one target, rebuilt per target link and copied into the stacked block
+    jacobian: qd.Tensor = field(float, shape=(6, ENTITY_DOFS, ENVS))
+    # Jacobian of all targets stacked
+    jacobian_stacked: qd.Tensor = field(float, shape=(IK_ERRS, ENTITY_DOFS, ENVS))
+    # Lower Cholesky factor of the damped normal matrix, J J^T + damping^2 I in the error space or J^T J + damping^2 I
+    # in the dof space, whichever is smaller (see func_inverse_kinematics), its upper triangle unused
+    chol: qd.Tensor = field(float, shape=(IK_NORMAL, IK_NORMAL, ENVS))
+    # Pose residual of all targets stacked, the best one across restarts, and the solution of the normal equations
+    err_pose: qd.Tensor = field(float, shape=(IK_ERRS, ENVS))
+    err_pose_best: qd.Tensor = field(float, shape=(IK_ERRS, ENVS))
+    x: qd.Tensor = field(float, shape=(IK_NORMAL, ENVS))
+    # Joint-space step, and the best configuration across restarts
+    dq: qd.Tensor = field(float, shape=(ENTITY_DOFS, ENVS))
+    qpos_best: qd.Tensor = field(float, shape=(ENTITY_QS, ENVS))
+
+
+class IKScratchFK(Data, kind=DataKind.SCRATCH):
+    """Forward kinematics of the inverse-kinematics solve of an entity, apart from the state of the solver.
+
+    It holds the configuration the solve iterates and the link and joint frames of that configuration, one column per
+    environment.
+    """
+
+    qpos: qd.Tensor = field(float, shape=(ENTITY_QS, ENVS))
+    # Written by func_forward_kinematics_scratch
+    links_pos: qd.Tensor = field((float, 3), shape=(ENTITY_LINKS, ENVS))
+    links_quat: qd.Tensor = field((float, 4), shape=(ENTITY_LINKS, ENVS))
+    joints_xanchor: qd.Tensor = field((float, 3), shape=(ENTITY_JOINTS, ENVS))
+    joints_xaxis: qd.Tensor = field((float, 3), shape=(ENTITY_JOINTS, ENVS))
+
+
+class IKTargets(Data, kind=DataKind.SCRATCH):
+    """Targets and dofs of an inverse-kinematics solve, one column per environment or per restart of the planner.
+
+    The caller writes every field before the solve.
+    """
+
+    # Global indices of the target links, entity-local indices of the dofs to move, and the columns to solve
+    links_idx: qd.Tensor = field(int, shape=(IK_TARGETS,))
+    dofs_idx: qd.Tensor = field(int, shape=(ENTITY_DOFS,))
+    envs_idx: qd.Tensor = field(int, shape=(ENVS,))
+    # Target pose per (link, column) in the world frame, and the link-local point it drives
+    pos: qd.Tensor = field((float, 3), shape=(IK_TARGETS, ENVS))
+    quat: qd.Tensor = field((float, 4), shape=(IK_TARGETS, ENVS))
+    local_point: qd.Tensor = field((float, 3), shape=(IK_TARGETS,))
+    # Initial configuration per column, read when has_custom_init_qpos is set
+    init_qpos: qd.Tensor = field(float, shape=(ENTITY_QS, ENVS))
+    # The position and rotation axes to solve for all links, and the position and rotation switches of each link
+    pos_mask: qd.Tensor = field(float, shape=(3,))
+    rot_mask: qd.Tensor = field(float, shape=(3,))
+    link_pos_mask: qd.Tensor = field(int, shape=(IK_TARGETS,))
+    link_rot_mask: qd.Tensor = field(int, shape=(IK_TARGETS,))
+
+
+class IKScratch(Data, kind=DataKind.SCRATCH):
+    """The scratch of the inverse-kinematics solves of every entity of a solver.
+
+    It spans the largest entity and the target cap, and a solve writes the leading rows its entity spans.
+    """
+
+    state: IKState
+    fk: IKScratchFK
+    targets: IKTargets
+
+
+@qd.func
+def func_forward_kinematics_scratch(
+    i_b: int,
+    i_e: int,
+    i_l_start: int,
+    i_j_start: int,
+    i_q_start: int,
+    qpos: qd.Tensor,
+    links_pos: qd.Tensor,
+    links_quat: qd.Tensor,
+    joints_xanchor: qd.Tensor,
+    joints_xaxis: qd.Tensor,
+    dyn_state: DynState,
+    dyn_info: DynInfo,
+    rigid_info: RigidInfo,
+    rigid_config: qd.template(),
+):
+    """Forward kinematics of one entity on caller-owned scratch buffers.
+
+    Reads the configuration from qpos[:, i_b] (entity-local q coordinates offset by i_q_start) and writes link poses
+    and joint frames at column i_b of the given tensors. The live solver state is only read (model info and the fixed
+    root pose). Handles every joint type, so callers get kinematics without mutating solver state.
+    """
+    for i_l in range(dyn_info.entities.link_start[i_e], dyn_info.entities.link_end[i_e]):
+        I_l = [i_l, i_b] if qd.static(rigid_config.batch_links_info) else i_l
+
+        pos = dyn_info.links.pos[I_l]
+        quat = dyn_info.links.quat[I_l]
+        i_pl = dyn_info.links.parent_idx[I_l]
+        if i_pl != -1:
+            parent_pos = links_pos[i_pl - i_l_start, i_b]
+            parent_quat = links_quat[i_pl - i_l_start, i_b]
+            pos = parent_pos + gu.qd_transform_by_quat(dyn_info.links.pos[I_l], parent_quat)
+            quat = gu.qd_transform_quat_by_quat(dyn_info.links.quat[I_l], parent_quat)
+
+        for i_j in range(dyn_info.links.joint_start[I_l], dyn_info.links.joint_end[I_l]):
+            I_j = [i_j, i_b] if qd.static(rigid_config.batch_joints_info) else i_j
+            joint_type = dyn_info.joints.type[I_j]
+            i_q_joint = dyn_info.joints.q_start[I_j]
+            i_d_joint = dyn_info.joints.dof_start[I_j]
+            I_d = [i_d_joint, i_b] if qd.static(rigid_config.batch_dofs_info) else i_d_joint
+
+            i_q_ = i_q_joint - i_q_start
+            if joint_type == gs.JOINT_TYPE.FREE:
+                # Six-DOF root: the configuration carries the base position (3) then orientation quaternion (4).
+                base_pos = qd.Vector([qpos[i_q_, i_b], qpos[i_q_ + 1, i_b], qpos[i_q_ + 2, i_b]], dt=gs.qd_float)
+                joints_xanchor[i_j - i_j_start, i_b] = base_pos
+                joints_xaxis[i_j - i_j_start, i_b] = qd.Vector([0.0, 0.0, 1.0], dt=gs.qd_float)
+                base_quat = qd.Vector(
+                    [qpos[i_q_ + 3, i_b], qpos[i_q_ + 4, i_b], qpos[i_q_ + 5, i_b], qpos[i_q_ + 6, i_b]], dt=gs.qd_float
+                )
+                pos = base_pos
+                quat = base_quat / base_quat.norm()
+            elif joint_type == gs.JOINT_TYPE.SPHERICAL:
+                # Three-DOF ball joint: the configuration carries a local orientation quaternion (4).
+                qloc = qd.Vector(
+                    [qpos[i_q_, i_b], qpos[i_q_ + 1, i_b], qpos[i_q_ + 2, i_b], qpos[i_q_ + 3, i_b]], dt=gs.qd_float
+                )
+                joints_xanchor[i_j - i_j_start, i_b] = gu.qd_transform_by_quat(dyn_info.joints.pos[I_j], quat) + pos
+                joints_xaxis[i_j - i_j_start, i_b] = gu.qd_transform_by_quat(
+                    qd.Vector([0.0, 0.0, 1.0], dt=gs.qd_float), quat
+                )
+                quat = gu.qd_transform_quat_by_quat(qloc, quat)
+                pos = joints_xanchor[i_j - i_j_start, i_b] - gu.qd_transform_by_quat(dyn_info.joints.pos[I_j], quat)
+            elif joint_type != gs.JOINT_TYPE.FIXED:
+                axis = qd.Vector([0.0, 0.0, 1.0], dt=gs.qd_float)
+                if joint_type == gs.JOINT_TYPE.REVOLUTE:
+                    axis = dyn_info.dofs.motion_ang[I_d]
+                else:
+                    axis = dyn_info.dofs.motion_vel[I_d]
+                joints_xanchor[i_j - i_j_start, i_b] = gu.qd_transform_by_quat(dyn_info.joints.pos[I_j], quat) + pos
+                joints_xaxis[i_j - i_j_start, i_b] = gu.qd_transform_by_quat(axis, quat)
+
+                q_delta = qpos[i_q_, i_b] - rigid_info.qpos0[i_q_joint, i_b]
+                if joint_type == gs.JOINT_TYPE.REVOLUTE:
+                    qloc = gu.qd_rotvec_to_quat(axis * q_delta)
+                    quat = gu.qd_transform_quat_by_quat(qloc, quat)
+                    pos = joints_xanchor[i_j - i_j_start, i_b] - gu.qd_transform_by_quat(dyn_info.joints.pos[I_j], quat)
+                else:
+                    pos = pos + joints_xaxis[i_j - i_j_start, i_b] * q_delta
+
+        # See func_forward_kinematics_link
+        i_fr = dyn_info.links.fixed_root_idx[I_l]
+        if i_fr != -1:
+            pos = dyn_state.fixed_roots.pos[i_fr, i_b]
+            quat = gu.qd_normalize(dyn_state.fixed_roots.quat[i_fr, i_b], rigid_info.EPS[None])
+        links_pos[i_l - i_l_start, i_b] = pos
+        links_quat[i_l - i_l_start, i_b] = quat
+
+
+@qd.func
+def func_jacobian_scratch(
+    i_b: int,
+    i_e: int,
+    i_j_start: int,
+    i_l_ee: int,
+    ee_pos: qd.types.vector(3),
+    jacobian: qd.Tensor,
+    joints_xanchor: qd.Tensor,
+    joints_xaxis: qd.Tensor,
+    dyn_info: DynInfo,
+    rigid_config: qd.template(),
+):
+    """Spatial Jacobian (6 x n_dofs) of the goal point at column i_b.
+
+    Reads the joint frames that func_forward_kinematics_scratch placed in the per-column scratch.
+
+    Walks the kinematic path from the target link to the entity root, filling each joint's columns from its world
+    axis and anchor (already placed by func_forward_kinematics_scratch into joints_xaxis / joints_xanchor). A
+    SPHERICAL joint contributes nothing, matching the solver-state Jacobian. Unmasked.
+    """
+    i_d_start = dyn_info.entities.dof_start[i_e]
+    for i, i_d_jac in qd.ndrange(6, jacobian.shape[1]):
+        jacobian[i, i_d_jac, i_b] = 0.0
+
+    i_l = i_l_ee
+    while i_l != -1:
+        I_l = [i_l, i_b] if qd.static(rigid_config.batch_links_info) else i_l
+        for i_j in range(dyn_info.links.joint_start[I_l], dyn_info.links.joint_end[I_l]):
+            I_j = [i_j, i_b] if qd.static(rigid_config.batch_joints_info) else i_j
+            i_d_jac = dyn_info.joints.dof_start[I_j] - i_d_start
+            if dyn_info.joints.type[I_j] == gs.JOINT_TYPE.REVOLUTE:
+                rotation = joints_xaxis[i_j - i_j_start, i_b]
+                translation = rotation.cross(ee_pos - joints_xanchor[i_j - i_j_start, i_b])
+                for i in qd.static(range(3)):
+                    jacobian[i, i_d_jac, i_b] = translation[i]
+                    jacobian[i + 3, i_d_jac, i_b] = rotation[i]
+            elif dyn_info.joints.type[I_j] == gs.JOINT_TYPE.PRISMATIC:
+                translation = joints_xaxis[i_j - i_j_start, i_b]
+                for i in qd.static(range(3)):
+                    jacobian[i, i_d_jac, i_b] = translation[i]
+            elif dyn_info.joints.type[I_j] == gs.JOINT_TYPE.FREE:
+                # Base translation moves the goal point directly; base rotation contributes a lever-arm term about
+                # the root position (the FREE joint's scratch anchor, placed by func_forward_kinematics_scratch).
+                base_pos = joints_xanchor[i_j - i_j_start, i_b]
+                for i_d_ in qd.static(range(3)):
+                    jacobian[i_d_, dyn_info.joints.dof_start[I_j] + i_d_ - i_d_start, i_b] = 1.0
+                for i_d_ in qd.static(range(3)):
+                    i_d = dyn_info.joints.dof_start[I_j] + i_d_ + 3
+                    I_d = [i_d, i_b] if qd.static(rigid_config.batch_dofs_info) else i_d
+                    rotation = dyn_info.dofs.motion_ang[I_d]
+                    translation = rotation.cross(ee_pos - base_pos)
+                    for i in qd.static(range(3)):
+                        jacobian[i, i_d - i_d_start, i_b] = translation[i]
+                        jacobian[i + 3, i_d - i_d_start, i_b] = rotation[i]
+        i_l = dyn_info.links.parent_idx[I_l]
+
+
+@qd.func
+def func_get_jacobian_per_env(
+    i_b: int,
+    i_l_target: int,
+    i_d_start: int,
+    local_point: qd.types.vector(3),
+    jacobian: qd.Tensor,
+    dyn_state: DynState,
+    dyn_info: DynInfo,
+    rigid_config: qd.template(),
+):
+    """Full spatial Jacobian (6 x n_dofs) of a target link's local point.
+
+    Written into column i_b of the buffer.
+
+    Sums the velocity contribution of each joint on the path to the root; i_d_start offsets global joint DOFs into
+    the buffer columns. Axis masking is left to the caller (the inverse-kinematics solver masks the stacked copy).
+    """
+    n_dofs = jacobian.shape[1]
+    for i, i_d_jac in qd.ndrange(6, n_dofs):
+        jacobian[i, i_d_jac, i_b] = 0.0
+
+    target_pos = dyn_state.links.pos[i_l_target, i_b] + gu.qd_transform_by_quat(
+        local_point, dyn_state.links.quat[i_l_target, i_b]
+    )
+    i_l = i_l_target
+    while i_l > -1:
+        I_l = [i_l, i_b] if qd.static(rigid_config.batch_links_info) else i_l
+
+        for i_j in range(dyn_info.links.joint_start[I_l], dyn_info.links.joint_end[I_l]):
+            I_j = [i_j, i_b] if qd.static(rigid_config.batch_joints_info) else i_j
+
+            if dyn_info.joints.type[I_j] == gs.JOINT_TYPE.FIXED:
+                pass
+
+            elif dyn_info.joints.type[I_j] == gs.JOINT_TYPE.REVOLUTE:
+                i_d_jac = dyn_info.joints.dof_start[I_j] - i_d_start
+                rotation = dyn_state.joints.xaxis[i_j, i_b]
+                translation = rotation.cross(target_pos - dyn_state.joints.xanchor[i_j, i_b])
+
+                for i in qd.static(range(3)):
+                    jacobian[i, i_d_jac, i_b] = translation[i]
+                    jacobian[i + 3, i_d_jac, i_b] = rotation[i]
+
+            elif dyn_info.joints.type[I_j] == gs.JOINT_TYPE.PRISMATIC:
+                i_d_jac = dyn_info.joints.dof_start[I_j] - i_d_start
+                translation = dyn_state.joints.xaxis[i_j, i_b]
+
+                for i in qd.static(range(3)):
+                    jacobian[i, i_d_jac, i_b] = translation[i]
+
+            elif dyn_info.joints.type[I_j] == gs.JOINT_TYPE.FREE:
+                for i_d_ in qd.static(range(3)):
+                    i_d_jac = dyn_info.joints.dof_start[I_j] + i_d_ - i_d_start
+                    jacobian[i_d_, i_d_jac, i_b] = 1.0
+
+                for i_d_ in qd.static(range(3)):
+                    i_d = dyn_info.joints.dof_start[I_j] + i_d_ + 3
+                    i_d_jac = i_d - i_d_start
+                    I_d = [i_d, i_b] if qd.static(rigid_config.batch_dofs_info) else i_d
+                    rotation = dyn_info.dofs.motion_ang[I_d]
+                    translation = rotation.cross(target_pos - dyn_state.links.pos[i_l, i_b])
+
+                    for i in qd.static(range(3)):
+                        jacobian[i, i_d_jac, i_b] = translation[i]
+                        jacobian[i + 3, i_d_jac, i_b] = rotation[i]
+
+        i_l = dyn_info.links.parent_idx[I_l]
+
+
+@qd.kernel(fastcache=True)
+def kernel_get_jacobian(
+    i_l_target: int,
+    i_d_start: int,
+    local_point: qd.types.ndarray(),
+    jacobian: qd.Tensor,
+    dyn_state: DynState,
+    dyn_info: DynInfo,
+    rigid_config: qd.template(),
+    n_envs: int,
+):
+    """Full spatial Jacobian of a link-local point, for every environment column."""
+    point = qd.Vector([local_point[0], local_point[1], local_point[2]], dt=gs.qd_float)
+    qd.loop_config(serialize=rigid_config.para_level < gs.PARA_LEVEL.ALL)
+    for i_b in range(n_envs):
+        func_get_jacobian_per_env(i_b, i_l_target, i_d_start, point, jacobian, dyn_state, dyn_info, rigid_config)
+
+
+@qd.kernel(fastcache=True)
+def kernel_get_jacobian_zero(
+    i_l_target: int,
+    i_d_start: int,
+    jacobian: qd.Tensor,
+    dyn_state: DynState,
+    dyn_info: DynInfo,
+    rigid_config: qd.template(),
+    n_envs: int,
+):
+    """Full spatial Jacobian of a link origin, for every environment column."""
+    qd.loop_config(serialize=rigid_config.para_level < gs.PARA_LEVEL.ALL)
+    for i_b in range(n_envs):
+        func_get_jacobian_per_env(
+            i_b, i_l_target, i_d_start, qd.Vector.zero(gs.qd_float, 3), jacobian, dyn_state, dyn_info, rigid_config
+        )
+
+
+@qd.func
+def func_integrate_dq_scratch(
+    i_b: int,
+    i_e: int,
+    i_q_start: int,
+    dq: qd.Tensor,
+    qpos: qd.Tensor,
+    dyn_info: DynInfo,
+    rigid_config: qd.template(),
+    respect_joint_limit: bool,
+):
+    """Integrate a joint-space step into the scratch configuration column.
+
+    Mirrors the solver-state integrator on caller-owned qpos, leaving the live state untouched. dq is indexed by
+    entity-local DOF. A FREE root advances its position additively and its orientation by a world-frame delta
+    rotation, and a REVOLUTE / PRISMATIC DOF advances additively with optional limit clamping.
+    """
+
+    for i_l in range(dyn_info.entities.link_start[i_e], dyn_info.entities.link_end[i_e]):
+        I_l = [i_l, i_b] if qd.static(rigid_config.batch_links_info) else i_l
+        if dyn_info.links.n_dofs[I_l] == 0:
+            continue
+
+        i_j = dyn_info.links.joint_start[I_l]
+        I_j = [i_j, i_b] if qd.static(rigid_config.batch_joints_info) else i_j
+        joint_type = dyn_info.joints.type[I_j]
+
+        i_q_ = dyn_info.links.q_start[I_l] - i_q_start
+        i_d_start = dyn_info.links.dof_start[I_l]
+        i_d_link_start = i_d_start - dyn_info.entities.dof_start[i_e]
+
+        if joint_type == gs.JOINT_TYPE.FREE:
+            pos = qd.Vector([qpos[i_q_, i_b], qpos[i_q_ + 1, i_b], qpos[i_q_ + 2, i_b]])
+            pos = pos + qd.Vector([dq[i_d_link_start, i_b], dq[i_d_link_start + 1, i_b], dq[i_d_link_start + 2, i_b]])
+            quat = qd.Vector([qpos[i_q_ + 3, i_b], qpos[i_q_ + 4, i_b], qpos[i_q_ + 5, i_b], qpos[i_q_ + 6, i_b]])
+            dquat = gu.qd_rotvec_to_quat(
+                qd.Vector(
+                    [dq[i_d_link_start + 3, i_b], dq[i_d_link_start + 4, i_b], dq[i_d_link_start + 5, i_b]],
+                    dt=gs.qd_float,
+                )
+            )
+            # The delta rotation is expressed in the world frame, so it composes on the left of the orientation.
+            quat = gu.qd_transform_quat_by_quat(quat, dquat)
+            for i in qd.static(range(3)):
+                qpos[i_q_ + i, i_b] = pos[i]
+            for i in qd.static(range(4)):
+                qpos[i_q_ + i + 3, i_b] = quat[i]
+
+        elif joint_type == gs.JOINT_TYPE.FIXED:
+            pass
+
+        else:
+            for i_d_ in range(dyn_info.links.n_dofs[I_l]):
+                qpos[i_q_ + i_d_, i_b] = qpos[i_q_ + i_d_, i_b] + dq[i_d_link_start + i_d_, i_b]
+                if respect_joint_limit:
+                    I_d = [i_d_start + i_d_, i_b] if qd.static(rigid_config.batch_dofs_info) else i_d_start + i_d_
+                    qpos[i_q_ + i_d_, i_b] = qd.math.clamp(
+                        qpos[i_q_ + i_d_, i_b], dyn_info.dofs.limit[I_d][0], dyn_info.dofs.limit[I_d][1]
+                    )
+
+
+@qd.func
+def func_inverse_kinematics(
+    i_e: int,
+    i_q_start: int,
+    i_l_start: int,
+    i_j_start: int,
+    seed: int,
+    dyn_state: DynState,
+    ik_state: IKState,
+    fk: IKScratchFK,
+    targets: IKTargets,
+    dyn_info: DynInfo,
+    rigid_info: RigidInfo,
+    rigid_config: qd.template(),
+    n_qs: int,
+    n_dofs_entity: int,
+    n_targets: int,
+    n_dofs_moved: int,
+    n_envs: int,
+    max_samples: int,
+    max_solver_iters: int,
+    damping: float,
+    pos_tol: float,
+    rot_tol: float,
+    max_step_size: float,
+    has_custom_init_qpos: bool,
+    respect_joint_limit: bool,
+):
+    """Damped-least-squares inverse kinematics for the target links.
+
+    Writes the best configuration found per column into ik_state.qpos_best.
+
+    Runs up to max_samples restarts of at most max_solver_iters Gauss-Newton steps against the stacked multi-target
+    pose error, keeping the least-error configuration. Every evaluation and integration happens on the caller-owned
+    forward-kinematics scratch (fk), so the live solver state is only read. Unconverged restarts resample
+    joint-limited DOFs with a counter-based draw, so the result is deterministic across parallel schedules.
+    """
+
+    n_errs = 6 * n_targets
+
+    # The damped normal equations are solved in the smaller of the error and dof spaces, the step
+    # J^T (J J^T + damping^2 I)^-1 err being equal to (J^T J + damping^2 I)^-1 J^T err. Both factor the damped Gram
+    # matrix A A^T + damping^2 I of the rows of A, those of J in the error space and those of J^T in the dof space.
+    # The x indices run over the space of the solve and the y indices over the other one, dofs or error dimensions
+    # depending on is_dof_space.
+    is_dof_space = n_dofs_moved < n_errs
+    n_x = n_dofs_moved if is_dof_space else n_errs
+    n_y = n_errs if is_dof_space else n_dofs_moved
+
+    qd.loop_config(serialize=rigid_config.para_level < gs.PARA_LEVEL.ALL)
+    for i_b_ in range(n_envs):
+        i_b = targets.envs_idx[i_b_]
+
+        # Seed the working configuration from the requested initial guess or the live solver configuration.
+        for i_q in range(n_qs):
+            if has_custom_init_qpos:
+                fk.qpos[i_q, i_b] = targets.init_qpos[i_q, i_b]
+            else:
+                fk.qpos[i_q, i_b] = rigid_info.qpos[i_q + i_q_start, i_b]
+
+        for i_err in range(n_errs):
+            ik_state.err_pose_best[i_err, i_b] = 1e4
+
+        is_solved = False
+        for i_sample in range(max_samples):
+            # The last iteration only evaluates the residual of the configuration the iteration budget ends on.
+            for i_iter in range(max_solver_iters + 1):
+                func_forward_kinematics_scratch(
+                    i_b,
+                    i_e,
+                    i_l_start,
+                    i_j_start,
+                    i_q_start,
+                    fk.qpos,
+                    fk.links_pos,
+                    fk.links_quat,
+                    fk.joints_xanchor,
+                    fk.joints_xaxis,
+                    dyn_state,
+                    dyn_info,
+                    rigid_info,
+                    rigid_config,
+                )
+
+                is_solved = True
+                for i_ee in range(n_targets):
+                    i_l_ee = targets.links_idx[i_ee]
+                    ee_quat = fk.links_quat[i_l_ee - i_l_start, i_b]
+                    ee_pos = fk.links_pos[i_l_ee - i_l_start, i_b] + gu.qd_transform_by_quat(
+                        targets.local_point[i_ee], ee_quat
+                    )
+
+                    err_pos = targets.pos[i_ee, i_b] - ee_pos
+                    for i_axis in range(3):
+                        err_pos[i_axis] = err_pos[i_axis] * (targets.pos_mask[i_axis] * targets.link_pos_mask[i_ee])
+                    if err_pos.norm() > pos_tol:
+                        is_solved = False
+
+                    err_rot = gu.qd_quat_to_rotvec(
+                        gu.qd_transform_quat_by_quat(gu.qd_inv_quat(ee_quat), targets.quat[i_ee, i_b])
+                    )
+                    for i_axis in range(3):
+                        err_rot[i_axis] = err_rot[i_axis] * (targets.rot_mask[i_axis] * targets.link_rot_mask[i_ee])
+                    if err_rot.norm() > rot_tol:
+                        is_solved = False
+
+                    for i_axis in range(3):
+                        ik_state.err_pose[i_ee * 6 + i_axis, i_b] = err_pos[i_axis]
+                        ik_state.err_pose[i_ee * 6 + i_axis + 3, i_b] = err_rot[i_axis]
+
+                if is_solved or i_iter == max_solver_iters:
+                    break
+
+                for i_ee in range(n_targets):
+                    i_l_ee = targets.links_idx[i_ee]
+                    ee_quat = fk.links_quat[i_l_ee - i_l_start, i_b]
+                    ee_pos = fk.links_pos[i_l_ee - i_l_start, i_b] + gu.qd_transform_by_quat(
+                        targets.local_point[i_ee], ee_quat
+                    )
+                    # Full single-link Jacobian over the entity DOFs, masked while stacking below like the residual.
+                    # A row left unmasked under a zero residual asks the step to hold that coordinate still.
+                    func_jacobian_scratch(
+                        i_b,
+                        i_e,
+                        i_j_start,
+                        i_l_ee,
+                        ee_pos,
+                        ik_state.jacobian,
+                        fk.joints_xanchor,
+                        fk.joints_xaxis,
+                        dyn_info,
+                        rigid_config,
+                    )
+                    for i_d_ in range(n_dofs_moved):
+                        i_d = targets.dofs_idx[i_d_]
+                        for i in qd.static(range(3)):
+                            ik_state.jacobian_stacked[i_ee * 6 + i, i_d_, i_b] = ik_state.jacobian[i, i_d, i_b] * (
+                                targets.pos_mask[i] * targets.link_pos_mask[i_ee]
+                            )
+                            ik_state.jacobian_stacked[i_ee * 6 + i + 3, i_d_, i_b] = ik_state.jacobian[
+                                i + 3, i_d, i_b
+                            ] * (targets.rot_mask[i] * targets.link_rot_mask[i_ee])
+
+                # In-place Cholesky factorization of the damped Gram matrix, forming each entry when it reaches it.
+                # Each entry carries a rounding error of about n * eps * |J|^2, which damping^2 must dominate near a
+                # singular configuration, so in fp32 a damping below about 1e-3 per metre of reach loses the accuracy
+                # of the step there. Rounding can push a pivot below damping^2, its exact lower bound, so it is floored.
+                for i_x in range(n_x):
+                    for j_x in range(i_x + 1):
+                        L_ij = gs.qd_float(0.0)
+                        for i_y in range(n_y):
+                            i_err = i_y if is_dof_space else i_x
+                            j_err = i_y if is_dof_space else j_x
+                            i_d_ = i_x if is_dof_space else i_y
+                            j_d_ = j_x if is_dof_space else i_y
+                            L_ij = L_ij + (
+                                ik_state.jacobian_stacked[i_err, i_d_, i_b]
+                                * ik_state.jacobian_stacked[j_err, j_d_, i_b]
+                            )
+                        for k_x in range(j_x):
+                            L_ij = L_ij - ik_state.chol[i_x, k_x, i_b] * ik_state.chol[j_x, k_x, i_b]
+                        if i_x == j_x:
+                            ik_state.chol[i_x, i_x, i_b] = qd.sqrt(qd.max(L_ij + damping**2, damping**2))
+                        else:
+                            ik_state.chol[i_x, j_x, i_b] = L_ij / ik_state.chol[j_x, j_x, i_b]
+
+                # Forward then backward substitution, of err in the error space and of J^T err in the dof space
+                for i_x in range(n_x):
+                    x_i = gs.qd_float(0.0)
+                    if is_dof_space:
+                        for i_err in range(n_errs):
+                            x_i = x_i + ik_state.jacobian_stacked[i_err, i_x, i_b] * ik_state.err_pose[i_err, i_b]
+                    else:
+                        x_i = ik_state.err_pose[i_x, i_b]
+                    for k_x in range(i_x):
+                        x_i = x_i - ik_state.chol[i_x, k_x, i_b] * ik_state.x[k_x, i_b]
+                    ik_state.x[i_x, i_b] = x_i / ik_state.chol[i_x, i_x, i_b]
+                for i_x_ in range(n_x):
+                    i_x = n_x - 1 - i_x_
+                    x_i = ik_state.x[i_x, i_b]
+                    for k_x in range(i_x + 1, n_x):
+                        x_i = x_i - ik_state.chol[k_x, i_x, i_b] * ik_state.x[k_x, i_b]
+                    ik_state.x[i_x, i_b] = x_i / ik_state.chol[i_x, i_x, i_b]
+
+                # The joint-space step is the solution in the dof space, and J^T times it in the error space
+                for i_d_ in range(n_dofs_entity):
+                    ik_state.dq[i_d_, i_b] = 0.0
+                for i_d_ in range(n_dofs_moved):
+                    i_d = targets.dofs_idx[i_d_]
+                    dq_unclamped = gs.qd_float(0.0)
+                    if is_dof_space:
+                        dq_unclamped = ik_state.x[i_d_, i_b]
+                    else:
+                        for i_err in range(n_errs):
+                            dq_unclamped = (
+                                dq_unclamped + ik_state.jacobian_stacked[i_err, i_d_, i_b] * ik_state.x[i_err, i_b]
+                            )
+                    ik_state.dq[i_d, i_b] = qd.math.clamp(dq_unclamped, -max_step_size, max_step_size)
+
+                func_integrate_dq_scratch(
+                    i_b, i_e, i_q_start, ik_state.dq, fk.qpos, dyn_info, rigid_config, respect_joint_limit
+                )
+
+            if is_solved:
+                for i_q in range(n_qs):
+                    ik_state.qpos_best[i_q, i_b] = fk.qpos[i_q, i_b]
+                for i_err in range(n_errs):
+                    ik_state.err_pose_best[i_err, i_b] = ik_state.err_pose[i_err, i_b]
+                break
+
+            is_improved = True
+            for i_ee in range(n_targets):
+                err_pos = qd.Vector([ik_state.err_pose[i_ee * 6 + i, i_b] for i in range(3)])
+                err_rot = qd.Vector([ik_state.err_pose[i_ee * 6 + i, i_b] for i in range(3, 6)])
+                err_pos_best = qd.Vector([ik_state.err_pose_best[i_ee * 6 + i, i_b] for i in range(3)])
+                err_rot_best = qd.Vector([ik_state.err_pose_best[i_ee * 6 + i, i_b] for i in range(3, 6)])
+                if err_pos.norm() > err_pos_best.norm() or err_rot.norm() > err_rot_best.norm():
+                    is_improved = False
+
+            if is_improved:
+                for i_q in range(n_qs):
+                    ik_state.qpos_best[i_q, i_b] = fk.qpos[i_q, i_b]
+                for i_err in range(n_errs):
+                    ik_state.err_pose_best[i_err, i_b] = ik_state.err_pose[i_err, i_b]
+
+            if respect_joint_limit and i_sample < max_samples - 1:
+                i_d_start = dyn_info.entities.dof_start[i_e]
+                for i_l in range(dyn_info.entities.link_start[i_e], dyn_info.entities.link_end[i_e]):
+                    I_l = [i_l, i_b] if qd.static(rigid_config.batch_links_info) else i_l
+
+                    has_dof_moved = False
+                    for i_d_ in range(n_dofs_moved):
+                        i_d = targets.dofs_idx[i_d_]
+                        i_d_link_start = dyn_info.links.dof_start[I_l] - i_d_start
+                        i_d_link_end = dyn_info.links.dof_end[I_l] - i_d_start
+                        if i_d_link_start <= i_d and i_d < i_d_link_end:
+                            has_dof_moved = True
+
+                    if has_dof_moved:
+                        for i_j in range(dyn_info.links.joint_start[I_l], dyn_info.links.joint_end[I_l]):
+                            I_j = [i_j, i_b] if qd.static(rigid_config.batch_joints_info) else i_j
+                            i_d = dyn_info.joints.dof_start[I_j]
+                            I_d = [i_d, i_b] if qd.static(rigid_config.batch_dofs_info) else i_d
+
+                            dof_limit = dyn_info.dofs.limit[I_d]
+                            if (
+                                dyn_info.joints.type[I_j] == gs.JOINT_TYPE.REVOLUTE
+                                or dyn_info.joints.type[I_j] == gs.JOINT_TYPE.PRISMATIC
+                            ) and qd_isfinite(dof_limit):
+                                i_q_joint = dyn_info.joints.q_start[I_j]
+                                # Counter-based draw keyed on (env, restart, DOF). A qd.random() per-thread stream
+                                # would order by the parallel schedule, which makes the resampled configuration, and
+                                # thus the returned one, nondeterministic across runs.
+                                fk.qpos[i_q_joint - i_q_start, i_b] = dof_limit[0] + gu.qd_hash01(
+                                    seed, i_b, i_sample, i_q_joint
+                                ) * (dof_limit[1] - dof_limit[0])
+
+
+@qd.kernel(fastcache=True)
+def kernel_inverse_kinematics_entity(
+    i_e: int,
+    i_q_start: int,
+    i_l_start: int,
+    i_j_start: int,
+    seed: int,
+    dyn_state: DynState,
+    ik_state: IKState,
+    fk: IKScratchFK,
+    targets: IKTargets,
+    dyn_info: DynInfo,
+    rigid_info: RigidInfo,
+    rigid_config: qd.template(),
+    n_qs: int,
+    n_dofs_entity: int,
+    n_targets: int,
+    n_dofs_moved: int,
+    n_envs: int,
+    max_samples: int,
+    max_solver_iters: int,
+    damping: float,
+    pos_tol: float,
+    rot_tol: float,
+    max_step_size: float,
+    has_custom_init_qpos: bool,
+    respect_joint_limit: bool,
+):
+    """Entity-facing launch wrapper forwarding the IK scratch and model scalars to func_inverse_kinematics."""
+    func_inverse_kinematics(
+        i_e,
+        i_q_start,
+        i_l_start,
+        i_j_start,
+        seed,
+        dyn_state,
+        ik_state,
+        fk,
+        targets,
+        dyn_info,
+        rigid_info,
+        rigid_config,
+        n_qs,
+        n_dofs_entity,
+        n_targets,
+        n_dofs_moved,
+        n_envs,
+        max_samples,
+        max_solver_iters,
+        damping,
+        pos_tol,
+        rot_tol,
+        max_step_size,
+        has_custom_init_qpos,
+        respect_joint_limit,
+    )
+
+
+@qd.kernel(fastcache=True)
+def kernel_set_ik_targets(
+    links_idx: qd.types.ndarray(),
+    dofs_idx: qd.types.ndarray(),
+    envs_idx: qd.types.ndarray(),
+    poss: qd.types.ndarray(),
+    quats: qd.types.ndarray(),
+    local_points: qd.types.ndarray(),
+    init_qpos: qd.types.ndarray(),
+    pos_mask: qd.types.ndarray(),
+    rot_mask: qd.types.ndarray(),
+    link_pos_mask: qd.types.ndarray(),
+    link_rot_mask: qd.types.ndarray(),
+    targets: IKTargets,
+):
+    """Copy externally supplied inverse-kinematics targets into the solver-side struct (non-zero-copy fallback)."""
+    for i_ee in range(links_idx.shape[0]):
+        targets.links_idx[i_ee] = links_idx[i_ee]
+        targets.link_pos_mask[i_ee] = link_pos_mask[i_ee]
+        targets.link_rot_mask[i_ee] = link_rot_mask[i_ee]
+        targets.local_point[i_ee] = qd.Vector([local_points[i_ee, 0], local_points[i_ee, 1], local_points[i_ee, 2]])
+        for i_b_ in range(envs_idx.shape[0]):
+            i_b = envs_idx[i_b_]
+            targets.pos[i_ee, i_b] = qd.Vector([poss[i_ee, i_b_, 0], poss[i_ee, i_b_, 1], poss[i_ee, i_b_, 2]])
+            targets.quat[i_ee, i_b] = qd.Vector(
+                [quats[i_ee, i_b_, 0], quats[i_ee, i_b_, 1], quats[i_ee, i_b_, 2], quats[i_ee, i_b_, 3]]
+            )
+    for i_d_ in range(dofs_idx.shape[0]):
+        targets.dofs_idx[i_d_] = dofs_idx[i_d_]
+    for i_b_ in range(envs_idx.shape[0]):
+        i_b = envs_idx[i_b_]
+        targets.envs_idx[i_b_] = i_b
+        for i_q in range(init_qpos.shape[1]):
+            targets.init_qpos[i_q, i_b] = init_qpos[i_b_, i_q]
+    for i in qd.static(range(3)):
+        targets.pos_mask[i] = pos_mask[i]
+        targets.rot_mask[i] = rot_mask[i]
+
+
+@qd.kernel(fastcache=True)
+def kernel_forward_kinematics_query(
+    i_e: int,
+    qs_idx: qd.types.ndarray(),
+    links_idx: qd.types.ndarray(),
+    envs_idx: qd.types.ndarray(),
+    links_pos: qd.types.ndarray(),
+    links_quat: qd.types.ndarray(),
+    qpos: qd.types.ndarray(),
+    qpos_cache: qd.Tensor,
+    dyn_state: DynState,
+    dyn_info: DynInfo,
+    rigid_info: RigidInfo,
+    rigid_config: qd.template(),
+):
+    """Link poses of one entity at a queried configuration, leaving the live configuration as it was.
+
+    The queried configuration is written into the solver, forward kinematics runs, the poses are read out, and the
+    saved configuration is restored and re-propagated. qpos_cache spans the solver configuration, so the global q
+    indices index it directly.
+    """
+    qd.loop_config(serialize=rigid_config.para_level < gs.PARA_LEVEL.PARTIAL)
+    for i_q_, i_b_ in qd.ndrange(qs_idx.shape[0], envs_idx.shape[0], axes=qd.static(eoa(rigid_info.qpos))):
+        i_q = qs_idx[i_q_]
+        i_b = envs_idx[i_b_]
+        qpos_cache[i_q, i_b] = rigid_info.qpos[i_q, i_b]
+        rigid_info.qpos[i_q, i_b] = qpos[i_b_, i_q_]
+
+    i_l_base = dyn_info.entities.link_start[i_e]
+    qd.loop_config(serialize=rigid_config.para_level < gs.PARA_LEVEL.ALL)
+    for i_b_ in range(envs_idx.shape[0]):
+        i_b = envs_idx[i_b_]
+        I_l_base = [i_l_base, i_b] if qd.static(rigid_config.batch_links_info) else i_l_base
+        i_rl = dyn_info.links.root_idx[I_l_base]
+        func_forward_kinematics_root(
+            i_rl, i_b, rigid_info.qpos, dyn_state, dyn_info, rigid_info, rigid_config, is_backward=False
+        )
+
+    qd.loop_config(serialize=qd.static(rigid_config.para_level < gs.PARA_LEVEL.PARTIAL))
+    for i_l_, i_b_ in qd.ndrange(links_idx.shape[0], envs_idx.shape[0], axes=qd.static(eoa(dyn_state.links.pos))):
+        i_l = links_idx[i_l_]
+        i_b = envs_idx[i_b_]
+        for i in qd.static(range(3)):
+            links_pos[i_b_, i_l_, i] = dyn_state.links.pos[i_l, i_b][i]
+        for i in qd.static(range(4)):
+            links_quat[i_b_, i_l_, i] = dyn_state.links.quat[i_l, i_b][i]
+
+    qd.loop_config(serialize=rigid_config.para_level < gs.PARA_LEVEL.PARTIAL)
+    for i_q_, i_b_ in qd.ndrange(qs_idx.shape[0], envs_idx.shape[0], axes=qd.static(eoa(rigid_info.qpos))):
+        i_q = qs_idx[i_q_]
+        i_b = envs_idx[i_b_]
+        rigid_info.qpos[i_q, i_b] = qpos_cache[i_q, i_b]
+
+    qd.loop_config(serialize=rigid_config.para_level < gs.PARA_LEVEL.ALL)
+    for i_b_ in range(envs_idx.shape[0]):
+        i_b = envs_idx[i_b_]
+        I_l_base = [i_l_base, i_b] if qd.static(rigid_config.batch_links_info) else i_l_base
+        i_rl = dyn_info.links.root_idx[I_l_base]
+        func_forward_kinematics_root(
+            i_rl, i_b, rigid_info.qpos, dyn_state, dyn_info, rigid_info, rigid_config, is_backward=False
+        )

@@ -1,818 +1,1276 @@
-from copy import copy
+from collections.abc import Sequence
 from itertools import chain
-from typing import Literal, TYPE_CHECKING
+from typing import TYPE_CHECKING, overload
 
 import numpy as np
-import gstaichi as ti
 import torch
-import trimesh
 
 import genesis as gs
-from genesis.engine.materials.base import Material
-from genesis.options.morphs import Morph
-from genesis.options.surfaces import Surface
+from genesis.constants import link_ref_frame
+from genesis.engine.render_context import DynamicTextureMixin
+from genesis.typing import UnitVec4FType, Vec3FType
 from genesis.utils import geom as gu
-from genesis.utils import linalg as lu
-from genesis.utils import mesh as mu
-from genesis.utils import mjcf as mju
-from genesis.utils import terrain as tu
-from genesis.utils import urdf as uu
-from genesis.utils.misc import ALLOCATE_TENSOR_WARNING, tensor_to_array, ti_field_to_torch
+from genesis.utils.misc import DeprecationError, broadcast_tensor, qd_to_torch
 
 from ..base_entity import Entity
+from .description import (
+    KinematicAttachmentDescription,
+    KinematicEntityDescription,
+    KinematicLinkDescription,
+    RigidEntityDescription,
+    RigidEqualityDescription,
+    RigidJointDescription,
+    RigidLinkDescription,
+    _balanced_variant_mapping,
+)
+from .inertial import RHO_MUJOCO, RHO_OBJECT, RHO_ROBOT, compose_inertial_from_g_infos, finalize_inertial
 from .rigid_equality import RigidEquality
-from .rigid_geom import RigidGeom
+from .rigid_geom import RigidGeom, RigidVisGeom
 from .rigid_joint import RigidJoint
-from .rigid_link import RigidLink
+from .rigid_link import KinematicLink, RigidLink
 
 if TYPE_CHECKING:
-    from genesis.engine.solvers.rigid.rigid_solver_decomp import RigidSolver
     from genesis.engine.scene import Scene
+    from genesis.engine.solvers.kinematic_solver import KinematicSolver
+    from genesis.engine.solvers.rigid.rigid_solver import RigidSolver
+    from genesis.typing import IndexType
 
 
-@ti.data_oriented
-class RigidEntity(Entity):
+def get_variants_kinematics(entity, n_envs: int):
+    """Get the links, joints and qpos0 of every variant of an entity, and the variant each environment carries.
+
+    The first variant holds the live links and joints, which an attach reshapes, and a homogeneous entity holds this
+    one alone. The other variants of a heterogeneous entity, which an attach refuses, hold those their descriptions
+    state. Returns, for every variant, the descriptions of its links and of its joints and its neutral configuration
+    (qpos0), then the variant carried by each of the 'n_envs' environment rows.
     """
-    Entity class in rigid body systems. One rigid entity can be a robot, a terrain, a floating rigid body, etc.
+    variants = entity.desc.variants[1:]
+    variants_links = [[link.desc for link in entity.links], *[variant.links for variant in variants]]
+    variants_joints = [
+        [joint.desc for joint in entity.joints],
+        *[[j_desc for l_desc in variant.links for j_desc in l_desc.joints] for variant in variants],
+    ]
+    variants_qpos0 = [variant.init_qpos for variant in entity.desc.variants] or [entity.init_qpos]
+    envs_variant_idx = _balanced_variant_mapping(len(variants_links), n_envs)
+    return variants_links, variants_joints, variants_qpos0, envs_variant_idx
+
+
+def compute_forward_kinematics(entities, n_envs: int, qpos=None):
+    """Compute the world poses of the links and the geoms of rigid entities on the host, from their descriptions alone.
+
+    It reads no solver data, so it runs before the rigid solver allocates any. 'n_envs' is the number of environment
+    rows returned, each taking the variant of a heterogeneous entity that the solver dispatches to it (see
+    'get_variants_kinematics'). 'qpos' gathers the generalized coordinates of the entities in order, one row per
+    environment, and defaults to the neutral configuration (qpos0). The parent of every attached entity must be part of
+    'entities'.
+
+    Returns the positions and the quaternions of the links of the entities in order, then those of their geoms, then
+    the world anchors and axes of their joints, each with a leading environment dimension. A fixed joint has a null
+    axis, and a free joint takes the world vertical axis at the origin of its link.
+    """
+    links_idx = np.array([link.idx for entity in entities for link in entity.links])
+    links_parent_global_idx = np.array([link.parent_idx for entity in entities for link in entity.links])
+    links_parent_idx = np.where(links_parent_global_idx == -1, -1, np.searchsorted(links_idx, links_parent_global_idx))
+    links_n_joints = np.array([link.n_joints for entity in entities for link in entity.links])
+    links_joint_start = np.cumsum(links_n_joints) - links_n_joints
+    joints_type = np.array([joint.type for entity in entities for joint in entity.joints])
+    joints_n_qs = np.array([joint.n_qs for entity in entities for joint in entity.joints])
+    joints_q_start = np.cumsum(joints_n_qs) - joints_n_qs
+    geoms_link_idx = np.searchsorted(links_idx, [geom.link.idx for entity in entities for geom in entity.geoms])
+    geoms_init_pos = np.array([geom.init_pos for entity in entities for geom in entity.geoms]).reshape((-1, 3))
+    geoms_init_quat = np.array([geom.init_quat for entity in entities for geom in entity.geoms]).reshape((-1, 4))
+    # Homogeneous entities at their neutral configuration stand at the same poses in every environment
+    n_envs_computed = 1 if qpos is None and not any([entity.desc.variants for entity in entities]) else n_envs
+
+    # The parameters of every variant of every entity, then the row each environment reads from
+    links_pos_table, links_quat_table, joints_pos_table, joints_axis_table, qpos0_table = [], [], [], [], []
+    links_table_idx, joints_table_idx, qs_table_idx = [], [], []
+    for entity in entities:
+        variants_links, variants_joints, variants_qpos0, envs_variant_idx = get_variants_kinematics(
+            entity, n_envs=n_envs_computed
+        )
+        envs_variant_idx = envs_variant_idx[:, None]
+        links_table_idx.append(len(links_pos_table) + envs_variant_idx * entity.n_links + np.arange(entity.n_links))
+        joints_table_idx.append(len(joints_pos_table) + envs_variant_idx * entity.n_joints + np.arange(entity.n_joints))
+        qs_table_idx.append(len(qpos0_table) + envs_variant_idx * entity.n_qs + np.arange(entity.n_qs))
+        for links, joints in zip(variants_links, variants_joints):
+            links_pos_table += [l_desc.pos for l_desc in links]
+            links_quat_table += [l_desc.quat for l_desc in links]
+            joints_pos_table += [j_desc.pos for j_desc in joints]
+            # A revolute joint turns about its angular motion axis, a prismatic one slides along its linear one, a fixed
+            # one has no axis, and the others take the vertical axis of the link frame
+            joints_axis_table += [
+                j_desc.dofs_motion_ang[0]
+                if j_desc.type == gs.JOINT_TYPE.REVOLUTE
+                else j_desc.dofs_motion_vel[0]
+                if j_desc.type == gs.JOINT_TYPE.PRISMATIC
+                else gu.zero_pos()
+                if j_desc.type == gs.JOINT_TYPE.FIXED
+                else np.array((0.0, 0.0, 1.0))
+                for j_desc in joints
+            ]
+        qpos0_table += [q for qpos0 in variants_qpos0 for q in qpos0]
+    links_pos = np.array(links_pos_table)[np.concatenate(links_table_idx, axis=1)]
+    links_quat = np.array(links_quat_table)[np.concatenate(links_table_idx, axis=1)]
+    joints_pos = np.array(joints_pos_table).reshape((-1, 3))[np.concatenate(joints_table_idx, axis=1)]
+    joints_axis = np.array(joints_axis_table).reshape((-1, 3))[np.concatenate(joints_table_idx, axis=1)]
+    qpos0 = np.array(qpos0_table)[np.concatenate(qs_table_idx, axis=1)]
+    if qpos is None:
+        qpos = qpos0
+    joints_xanchor = np.empty_like(joints_pos)
+    joints_xaxis = np.empty_like(joints_axis)
+
+    links_depth = np.zeros_like(links_parent_idx)
+    links_ancestor_idx = links_parent_idx.copy()
+    while (links_ancestor_idx != -1).any():
+        has_ancestor_mask = links_ancestor_idx != -1
+        links_depth += has_ancestor_mask
+        links_ancestor_idx[has_ancestor_mask] = links_parent_idx[links_ancestor_idx[has_ancestor_mask]]
+
+    # Walk the kinematic trees one depth level at a time, the parents of a level being final once it is reached
+    for depth in range(links_depth.max() + 1):
+        links_level_idx = np.flatnonzero(links_depth == depth)
+        if depth > 0:
+            links_level_parent_idx = links_parent_idx[links_level_idx]
+            links_pos[:, links_level_idx], links_quat[:, links_level_idx] = gu.transform_pos_quat_by_trans_quat(
+                links_pos[:, links_level_idx],
+                links_quat[:, links_level_idx],
+                links_pos[:, links_level_parent_idx],
+                links_quat[:, links_level_parent_idx],
+            )
+
+        # The joints of a link chain in order, so each slot moves the links that hold that many joints at least.
+        # Revolute and prismatic joints move from qpos0, a spherical joint sets the orientation relative to the frame
+        # the link stands at, and a free joint sets the world pose. Rotations turn about the joint anchor.
+        for i_slot in range(links_n_joints[links_level_idx].max(initial=0)):
+            links_slot_idx = links_level_idx[links_n_joints[links_level_idx] > i_slot]
+            joints_slot_idx = links_joint_start[links_slot_idx] + i_slot
+            joints_slot_type = joints_type[joints_slot_idx]
+            joints_slot_q_start = joints_q_start[joints_slot_idx]
+            pos, quat = links_pos[:, links_slot_idx], links_quat[:, links_slot_idx]
+            xanchor = pos + gu.transform_by_quat(joints_pos[:, joints_slot_idx], quat)
+            xaxis = gu.transform_by_quat(joints_axis[:, joints_slot_idx], quat)
+
+            free_mask = joints_slot_type == gs.JOINT_TYPE.FREE
+            q_free = qpos[:, joints_slot_q_start[free_mask, None] + np.arange(7)]
+            pos[:, free_mask] = xanchor[:, free_mask] = q_free[..., :3]
+            quat[:, free_mask] = q_free[..., 3:] / np.linalg.norm(q_free[..., 3:], axis=-1, keepdims=True)
+            xaxis[:, free_mask] = (0.0, 0.0, 1.0)
+
+            prismatic_mask = joints_slot_type == gs.JOINT_TYPE.PRISMATIC
+            q_prismatic_idx = joints_slot_q_start[prismatic_mask]
+            q_prismatic_delta = qpos[:, q_prismatic_idx] - qpos0[:, q_prismatic_idx]
+            pos[:, prismatic_mask] += xaxis[:, prismatic_mask] * q_prismatic_delta[..., None]
+
+            revolute_mask = joints_slot_type == gs.JOINT_TYPE.REVOLUTE
+            spherical_mask = joints_slot_type == gs.JOINT_TYPE.SPHERICAL
+            rotation_mask = revolute_mask | spherical_mask
+            q_revolute_idx = joints_slot_q_start[revolute_mask]
+            angle = qpos[:, q_revolute_idx] - qpos0[:, q_revolute_idx]
+            joint_quat = np.empty((n_envs_computed, rotation_mask.sum(), 4))
+            joint_quat[:, revolute_mask[rotation_mask]] = gu.axis_angle_to_quat(
+                angle, joints_axis[:, joints_slot_idx[revolute_mask]]
+            )
+            joint_quat[:, spherical_mask[rotation_mask]] = qpos[
+                :, joints_slot_q_start[spherical_mask, None] + np.arange(4)
+            ]
+            quat[:, rotation_mask] = gu.transform_quat_by_quat(joint_quat, quat[:, rotation_mask])
+            anchor_offset = gu.transform_by_quat(joints_pos[:, joints_slot_idx[rotation_mask]], quat[:, rotation_mask])
+            pos[:, rotation_mask] = xanchor[:, rotation_mask] - anchor_offset
+
+            links_pos[:, links_slot_idx], links_quat[:, links_slot_idx] = pos, quat
+            joints_xanchor[:, joints_slot_idx], joints_xaxis[:, joints_slot_idx] = xanchor, xaxis
+
+    geoms_pos, geoms_quat = gu.transform_pos_quat_by_trans_quat(
+        np.tile(geoms_init_pos, (n_envs_computed, 1, 1)),
+        np.tile(geoms_init_quat, (n_envs_computed, 1, 1)),
+        links_pos[:, geoms_link_idx],
+        links_quat[:, geoms_link_idx],
+    )
+    poses = (links_pos, links_quat, geoms_pos, geoms_quat, joints_xanchor, joints_xaxis)
+    return tuple([np.broadcast_to(values, (n_envs, *values.shape[1:])) for values in poses])
+
+
+class KinematicEntity(DynamicTextureMixin, Entity):
+    """
+    Base entity class for articulated rigid-body systems (morphology, FK, Jacobian, IK).
+
+    Used directly by KinematicSolver for visualization-only kinematic entities,
+    and subclassed by RigidEntity as a type marker for physics-enabled entities.
     """
 
     # override typing
-    _solver: "RigidSolver"
+    _solver: "KinematicSolver"
 
-    def __init__(
-        self,
-        scene: "Scene",
-        solver: "RigidSolver",
-        material: Material,
-        morph: Morph,
-        surface: Surface,
-        idx: int,
-        idx_in_solver,
-        link_start: int = 0,
-        joint_start: int = 0,
-        q_start=0,
-        dof_start=0,
-        geom_start=0,
-        cell_start=0,
-        vert_start=0,
-        verts_state_start=0,
-        face_start=0,
-        edge_start=0,
-        vgeom_start=0,
-        vvert_start=0,
-        vface_start=0,
-        equality_start=0,
-        visualize_contact: bool = False,
-    ):
-        super().__init__(idx, scene, morph, solver, material, surface)
+    _description_cls = KinematicEntityDescription
 
-        self._idx_in_solver = idx_in_solver
-        self._link_start: int = link_start
-        self._joint_start: int = joint_start
-        self._q_start = q_start
-        self._dof_start = dof_start
-        self._geom_start = geom_start
-        self._cell_start = cell_start
-        self._vert_start = vert_start
-        self._face_start = face_start
-        self._edge_start = edge_start
-        self._verts_state_start = verts_state_start
-        self._vgeom_start = vgeom_start
-        self._vvert_start = vvert_start
-        self._vface_start = vface_start
-        self._equality_start = equality_start
+    def __init__(self, scene: "Scene", solver: "KinematicSolver", idx: int, desc: KinematicEntityDescription):
+        # Set heterogeneous support before super().__init__() because _get_morph_identifier() needs it
+        self._morph_heterogeneous = desc.spec.morphs[1:]
+        self._is_heterogeneous = bool(self._morph_heterogeneous)
 
-        self._base_links_idx = torch.tensor([self.base_link_idx], dtype=gs.tc_int, device=gs.device)
+        super().__init__(idx, scene, solver, desc)
 
-        self._visualize_contact: bool = visualize_contact
+        # Where this entity's links, joints and geoms begin in the solver: right after those of the entities it holds
+        self._idx_in_solver = solver.n_entities
+        self._link_start: int = solver.n_links
+        self._joint_start: int = solver.n_joints
+        self._q_start = solver.n_qs
+        self._dof_start = solver.n_dofs
+        self._vgeom_start = solver.n_vgeoms
+        self._vvert_start = solver.n_vverts
+        self._vface_start = solver.n_vfaces
 
-        self._is_free: bool = morph.is_free
-
-        self._is_built: bool = False
+        self._is_attached: bool = False
 
         self._load_model()
 
-    def _load_model(self):
+    def _add_heterogeneous_variant(self, link, v_link):
+        """Give a link the geoms one variant describes for it. A kinematic entity holds visual geoms alone.
+
+        RigidEntity overrides to additionally add collision geoms.
+        """
+        for g_desc in v_link.vgeoms:
+            link._add_vgeom(g_desc)
+        link._record_variant_vgeom_range(len(v_link.vgeoms))
+
+    def _reassign_heterogeneous_indices(self):
+        """Reassign vgeom indices for multi-link heterogeneous entities.
+
+        RigidEntity overrides to additionally handle collision geom indices.
+        """
+        running_vgeom_idx = self._vgeom_start
+        running_vvert = self._vvert_start
+        running_vface = self._vface_start
+
+        for link in self._links:
+            for vgeom in link.vgeoms:
+                vgeom._idx = running_vgeom_idx
+                vgeom._vvert_start = running_vvert
+                vgeom._vface_start = running_vface
+                running_vgeom_idx += 1
+                running_vvert += vgeom.n_vverts
+                running_vface += vgeom.n_vfaces
+
+        for link in self._links:
+            if link._variant_vgeom_ranges is None:
+                continue
+            vgeom_counts = [end - start for start, end in link._variant_vgeom_ranges]
+            vgeom_cursor = link.vgeoms[0].idx if link.vgeoms else 0
+            link._variant_vgeom_ranges = []
+            for count in vgeom_counts:
+                link._variant_vgeom_ranges.append((vgeom_cursor, vgeom_cursor + count))
+                vgeom_cursor += count
+
+    def _load_model(self) -> None:
+        """Create the links, joints and geoms the description holds (see 'KinematicEntityDescription')."""
         self._links = gs.List()
         self._joints = gs.List()
-        self._equalities = gs.List()
+        self._n_qs = 0
+        self._n_dofs = 0
+        for l_desc in self._desc.links:
+            self._add_link(l_desc)
 
-        if isinstance(self._morph, gs.morphs.Mesh):
-            self._load_mesh(self._morph, self._surface)
-        elif isinstance(self._morph, (gs.morphs.MJCF, gs.morphs.URDF, gs.morphs.Drone)):
-            self._load_scene(self._morph, self._surface)
-        elif isinstance(self._morph, gs.morphs.Primitive):
-            self._load_primitive(self._morph, self._surface)
-        elif isinstance(self._morph, gs.morphs.Terrain):
-            self._load_terrain(self._morph, self._surface)
-        else:
-            gs.raise_exception(f"Unsupported morph: {self._morph}.")
+        if self._desc.variants:
+            # Init variant tracking on ALL links
+            for link in self._links:
+                link._init_variant_tracking()
+            for v_desc in self._desc.variants:
+                for link, v_link in zip(self._links, v_desc.links):
+                    self._add_heterogeneous_variant(link, v_link)
 
-        self._requires_jac_and_IK = self._morph.requires_jac_and_IK
-        self._is_local_collision_mask = isinstance(self._morph, gs.morphs.MJCF)
+            # For multi-link entities, reassign indices and recompute variant ranges
+            if len(self._links) > 1:
+                self._reassign_heterogeneous_indices()
 
-        self._update_child_idxs()
+        # Gathered once every variant is added, since the visual geoms of the variants of a link follow its own
+        self._vgeoms = gs.List([vgeom for link in self._links for vgeom in link.vgeoms])
 
-    def _update_child_idxs(self):
-        for link in self._links:
-            if link.parent_idx != -1:
-                parent_link = self._links[link.parent_idx_local]
-                if link.idx not in parent_link.child_idxs:
-                    parent_link.child_idxs.append(link.idx)
-
-    def _load_primitive(self, morph, surface):
-        if morph.fixed:
-            joint_type = gs.JOINT_TYPE.FIXED
-            n_qs = 0
-            n_dofs = 0
-            init_qpos = np.zeros(0)
-        else:
-            joint_type = gs.JOINT_TYPE.FREE
-            n_qs = 7
-            n_dofs = 6
-            init_qpos = np.concatenate([morph.pos, morph.quat])
-
-        if isinstance(morph, gs.options.morphs.Box):
-            extents = np.array(morph.size)
-            tmesh = mu.create_box(extents=extents)
-            cmesh = tmesh
-            geom_data = extents
-            geom_type = gs.GEOM_TYPE.BOX
-            link_name_prefix = "box"
-
-        elif isinstance(morph, gs.options.morphs.Sphere):
-            tmesh = mu.create_sphere(radius=morph.radius)
-            cmesh = tmesh
-            geom_data = np.array([morph.radius])
-            geom_type = gs.GEOM_TYPE.SPHERE
-            link_name_prefix = "sphere"
-
-        elif isinstance(morph, gs.options.morphs.Cylinder):
-            tmesh = mu.create_cylinder(radius=morph.radius, height=morph.height)
-            cmesh = tmesh
-            geom_data = None
-            geom_type = gs.GEOM_TYPE.MESH
-            link_name_prefix = "cylinder"
-
-        elif isinstance(morph, gs.options.morphs.Plane):
-            tmesh, cmesh = mu.create_plane(normal=morph.normal, plane_size=morph.plane_size, tile_size=morph.tile_size)
-            geom_data = np.array(morph.normal)
-            geom_type = gs.GEOM_TYPE.PLANE
-            link_name_prefix = "plane"
-
-        else:
-            gs.raise_exception("Unsupported primitive shape")
-
-        # contains one visual geom (vgeom) and one collision geom (geom)
-        g_infos = []
-        if morph.visualization:
-            g_infos.append(
-                dict(
-                    contype=0,
-                    conaffinity=0,
-                    vmesh=gs.Mesh.from_trimesh(tmesh, surface=surface),
-                )
-            )
-        if morph.collision:
-            g_infos.append(
-                dict(
-                    contype=morph.contype,
-                    conaffinity=morph.conaffinity,
-                    mesh=gs.Mesh.from_trimesh(cmesh, surface=gs.surfaces.Collision()),
-                    type=geom_type,
-                    data=geom_data,
-                    sol_params=gu.default_solver_params(),
-                )
-            )
-
-        link, (joint,) = self._add_by_info(
-            l_info=dict(
-                is_robot=False,
-                name=f"{link_name_prefix}_baselink",
-                pos=np.array(morph.pos),
-                quat=np.array(morph.quat),
-                inertial_pos=None,  # we will compute the COM later based on the geometry
-                inertial_quat=gu.identity_quat(),
-                parent_idx=-1,
-            ),
-            j_infos=[
-                dict(
-                    name=f"{link_name_prefix}_baselink_joint",
-                    n_qs=n_qs,
-                    n_dofs=n_dofs,
-                    type=joint_type,
-                    init_qpos=init_qpos,
-                )
-            ],
-            g_infos=g_infos,
-            morph=morph,
-            surface=surface,
-        )
-
-    def _load_mesh(self, morph, surface):
-        if morph.fixed:
-            joint_type = gs.JOINT_TYPE.FIXED
-            n_qs = 0
-            n_dofs = 0
-            init_qpos = np.zeros(0)
-        else:
-            joint_type = gs.JOINT_TYPE.FREE
-            n_qs = 7
-            n_dofs = 6
-            init_qpos = np.concatenate([morph.pos, morph.quat])
-
-        # Load meshes
-        meshes = gs.Mesh.from_morph_surface(morph, surface)
-
-        g_infos = []
-        if morph.visualization:
-            for mesh in meshes:
-                g_infos.append(
-                    dict(
-                        contype=0,
-                        conaffinity=0,
-                        vmesh=mesh,
-                    )
-                )
-        if morph.collision:
-            # Merge them as a single one if requested
-            if morph.merge_submeshes_for_collision and len(meshes) > 1:
-                tmesh = trimesh.util.concatenate([mesh.trimesh for mesh in meshes])
-                mesh = gs.Mesh.from_trimesh(
-                    mesh=tmesh,
-                    surface=gs.surfaces.Collision(),
-                )
-                meshes = (mesh,)
-
-            for mesh in meshes:
-                g_infos.append(
-                    dict(
-                        contype=morph.contype,
-                        conaffinity=morph.conaffinity,
-                        mesh=mesh,
-                        type=gs.GEOM_TYPE.MESH,
-                        sol_params=gu.default_solver_params(),
-                    )
-                )
-
-        link_name = morph.file.rsplit("/", 1)[-1].replace(".", "_")
-
-        link, (joint,) = self._add_by_info(
-            l_info=dict(
-                is_robot=False,
-                name=f"{link_name}_baselink",
-                pos=np.array(morph.pos),
-                quat=np.array(morph.quat),
-                inertial_pos=None,  # we will compute the COM later based on the geometry
-                inertial_quat=gu.identity_quat(),
-                parent_idx=-1,
-            ),
-            j_infos=[
-                dict(
-                    name=f"{link_name}_baselink_joint",
-                    n_qs=n_qs,
-                    n_dofs=n_dofs,
-                    type=joint_type,
-                    init_qpos=init_qpos,
-                )
-            ],
-            g_infos=g_infos,
-            morph=morph,
-            surface=surface,
-        )
-
-    def _load_terrain(self, morph, surface):
-        vmesh, mesh, self.terrain_hf = tu.parse_terrain(morph, surface)
-        self.terrain_scale = np.array((morph.horizontal_scale, morph.vertical_scale), dtype=gs.np_float)
-
-        g_infos = []
-        if morph.visualization:
-            g_infos.append(
-                dict(
-                    contype=0,
-                    conaffinity=0,
-                    vmesh=vmesh,
-                )
-            )
-        if morph.collision:
-            g_infos.append(
-                dict(
-                    contype=1,
-                    conaffinity=1,
-                    mesh=mesh,
-                    type=gs.GEOM_TYPE.TERRAIN,
-                    sol_params=gu.default_solver_params(),
-                )
-            )
-
-        link, (joint,) = self._add_by_info(
-            l_info=dict(
-                is_robot=False,
-                name="baselink",
-                pos=np.array(morph.pos),
-                quat=np.array(morph.quat),
-                inertial_pos=None,
-                inertial_quat=gu.identity_quat(),
-                inertial_i=None,
-                inertial_mass=None,
-                parent_idx=-1,
-                invweight=None,
-            ),
-            j_infos=[
-                dict(
-                    name="joint_baselink",
-                    n_qs=0,
-                    n_dofs=0,
-                    type=gs.JOINT_TYPE.FIXED,
-                )
-            ],
-            g_infos=g_infos,
-            morph=morph,
-            surface=surface,
-        )
-
-    def _load_scene(self, morph, surface):
-        # Mujoco's unified MJCF+URDF parser is not good enough for now to be used for loading both MJCF and URDF files.
-        # First, it would happen when loading visual meshes having supported format (i.e. Collada files '.dae').
-        # Second, it does not take into account URDF 'mimic' joint constraints. However, it does a better job at
-        # initialized undetermined physics parameters.
-        if isinstance(morph, gs.morphs.MJCF):
-            # Mujoco's unified MJCF+URDF parser systematically for MJCF files
-            l_infos, links_j_infos, links_g_infos, eqs_info = mju.parse_xml(morph, surface)
-        else:
-            # Custom "legacy" URDF parser for loading geometries (visual and collision) and equality constraints.
-            # This is necessary because Mujoco cannot parse visual geometries (meshes) reliably for URDF.
-            l_infos, links_j_infos, links_g_infos, eqs_info = uu.parse_urdf(morph, surface)
-
-            # Mujoco's unified MJCF+URDF parser for only link, joints, and collision geometries properties.
-            morph_ = copy(morph)
-            morph_.visualization = False
-            try:
-                # Mujoco's unified MJCF+URDF parser for URDF files.
-                # Note that Mujoco URDF parser completely ignores equality constraints.
-                l_infos, links_j_infos_mj, links_g_infos_mj, _ = mju.parse_xml(morph_, surface)
-
-                # Mujoco is not parsing actuators properties
-                for j_info_gs in chain.from_iterable(links_j_infos):
-                    for j_info_mj in chain.from_iterable(links_j_infos_mj):
-                        if j_info_mj["name"] == j_info_gs["name"]:
-                            for name in ("dofs_force_range", "dofs_armature", "dofs_kp", "dofs_kv"):
-                                j_info_mj[name] = j_info_gs[name]
-                links_j_infos = links_j_infos_mj
-
-                # Take into account 'world' body if it was added automatically for our legacy URDF parser
-                if len(links_g_infos_mj) == len(links_g_infos) + 1:
-                    assert not links_g_infos_mj[0]
-                    links_g_infos.insert(0, [])
-                assert len(links_g_infos_mj) == len(links_g_infos)
-
-                # Update collision geometries, ignoring fake" visual geometries returned by Mujoco, (which is using
-                # collision as visual to avoid loading mesh files), and keeping the true visual geometries provided
-                # by our custom legacy URDF parser.
-                # Note that the Kinematic tree ordering is stable between Mujoco and Genesis (Hopefully!).
-                for link_g_infos, link_g_infos_mj in zip(links_g_infos, links_g_infos_mj):
-                    # Remove collision geometries from our legacy URDF parser
-                    for i_g, g_info in tuple(enumerate(link_g_infos))[::-1]:
-                        is_col = g_info["contype"] or g_info["conaffinity"]
-                        if is_col:
-                            del link_g_infos[i_g]
-
-                    # Add visual geometries from Mujoco's unified MJCF+URDF parser
-                    for g_info in link_g_infos_mj:
-                        is_col = g_info["contype"] or g_info["conaffinity"]
-                        if is_col:
-                            link_g_infos.append(g_info)
-            except (ValueError, AssertionError):
-                gs.logger.info("Falling back to legacy URDF parser. Default values of physics properties may be off.")
-
-        # Add free floating joint at root if necessary
-        if (
-            (isinstance(morph, gs.morphs.Drone) or (isinstance(morph, gs.morphs.URDF) and not morph.fixed))
-            and links_j_infos
-            and sum(j_info["n_dofs"] for j_info in links_j_infos[0]) == 0
-        ):
-            # Select the second joint down the kinematic tree if possible without messing up with fixed links to keep
-            root_idx = 0
-            for idx, (l_info, link_j_infos) in tuple(enumerate(zip(l_infos, links_j_infos)))[:2]:
-                if (
-                    l_info["name"] not in morph.links_to_keep
-                    and l_info["parent_idx"] in (0, -1)
-                    and sum(j_info["n_dofs"] for j_info in link_j_infos) == 0
-                ):
-                    root_idx = idx
-                    continue
-                break
-
-            # Define free joint
-            j_info = dict()
-            j_info["name"] = "root_joint"
-            j_info["type"] = gs.JOINT_TYPE.FREE
-            j_info["n_qs"] = 7
-            j_info["n_dofs"] = 6
-            j_info["init_qpos"] = np.concatenate([gu.zero_pos(), gu.identity_quat()])
-            j_info["pos"] = gu.zero_pos()
-            j_info["quat"] = gu.identity_quat()
-            j_info["dofs_motion_ang"] = np.eye(6, 3, -3)
-            j_info["dofs_motion_vel"] = np.eye(6, 3)
-            j_info["dofs_limit"] = np.tile([-np.inf, np.inf], (6, 1))
-            j_info["dofs_stiffness"] = np.zeros(6)
-            j_info["dofs_invweight"] = np.zeros(6)
-            j_info["dofs_frictionloss"] = np.zeros(6)
-            j_info["dofs_damping"] = np.zeros(6)
-            if isinstance(morph, gs.morphs.Drone):
-                mass_tot = sum(l_info["inertial_mass"] for l_info in l_infos)
-                j_info["dofs_damping"][3:] = mass_tot * morph.default_base_ang_damping_scale
-            j_info["dofs_armature"] = np.zeros(6)
-            j_info["dofs_kp"] = np.zeros((6,), dtype=gs.np_float)
-            j_info["dofs_kv"] = np.zeros((6,), dtype=gs.np_float)
-            j_info["dofs_force_range"] = np.tile([-np.inf, np.inf], (6, 1))
-            links_j_infos[root_idx] = [j_info]
-
-            # Rename root link for clarity if relevant
-            if root_idx == 0:
-                l_infos[root_idx]["name"] = "base"
-
-            # Shift root idx for all child links and replace root if no longer fixed wrt world
-            for i_l in range(root_idx, len(l_infos)):
-                l_info = l_infos[i_l]
-                if "root_idx" in l_info and l_info["root_idx"] in (root_idx + 1, i_l):
-                    l_info["root_idx"] = root_idx
-
-            # Must invalidate invweight for all child links and joints because the root joint was fixed when it was
-            # initially computed. Re-initialize it to some strictly negative value to trigger recomputation in solver.
-            for i_l in range(root_idx, len(l_infos)):
-                l_infos[i_l]["invweight"] = np.full((2,), fill_value=-1.0)
-                for j_info in links_j_infos[i_l]:
-                    j_info["dofs_invweight"] = np.full((j_info["n_dofs"],), fill_value=-1.0)
-
-        # Remove the world link if "useless", i.e. free or fixed joint without any geometry attached
-        if not links_g_infos[0] and sum(j_info["n_dofs"] for j_info in links_j_infos[0]) == 0:
-            del l_infos[0], links_j_infos[0], links_g_infos[0]
-            for l_info in l_infos:
-                l_info["parent_idx"] = max(l_info["parent_idx"] - 1, -1)
-                if "root_idx" in l_info:
-                    l_info["root_idx"] = max(l_info["root_idx"] - 1, -1)
-
-        # URDF is a robot description file so all links have same root_idx
-        if isinstance(morph, gs.morphs.URDF) and not morph._enable_mujoco_compatibility:
-            for l_info in l_infos:
-                l_info["root_idx"] = 0
-
-        # Genesis requires links associated with free joints to be attached to the world directly
-        for l_info, link_j_infos in zip(l_infos, links_j_infos):
-            if all(j_info["type"] == gs.JOINT_TYPE.FREE for j_info in link_j_infos):
-                l_info["parent_idx"] = -1
-
-        # Force recomputing inertial information based on geometry if ill-defined for some reason
-        is_inertia_invalid = False
-        for l_info, link_j_infos in zip(l_infos, links_j_infos):
-            if not all(j_info["type"] == gs.JOINT_TYPE.FIXED for j_info in link_j_infos) and (
-                (l_info.get("inertial_mass") is None or l_info["inertial_mass"] <= 0.0)
-                or (l_info.get("inertial_i") is None or np.diag(l_info["inertial_i"]) <= 0.0).any()
-            ):
-                if l_info.get("inertial_mass") is not None or l_info.get("inertial_i") is not None:
-                    gs.logger.debug(
-                        f"Invalid or undefined inertia for link '{l_info['name']}'. Force recomputing it based on geometry."
-                    )
-                l_info["inertial_i"] = None
-                l_info["inertial_mass"] = None
-                is_inertia_invalid = True
-        if is_inertia_invalid:
-            for l_info, link_j_infos in zip(l_infos, links_j_infos):
-                l_info["invweight"] = np.full((2,), fill_value=-1.0)
-                for j_info in link_j_infos:
-                    j_info["dofs_invweight"] = np.full((j_info["n_dofs"],), fill_value=-1.0)
-
-        # Define a flag that determines whether the link at hand is associated with a robot.
-        # Note that 0d array is used rather than native type because this algo requires mutable objects.
-        for l_info, link_j_infos in zip(l_infos, links_j_infos):
-            if not link_j_infos or all(j_info["type"] == gs.JOINT_TYPE.FIXED for j_info in link_j_infos):
-                if l_info["parent_idx"] >= 0:
-                    l_info["is_robot"] = l_infos[l_info["parent_idx"]]["is_robot"]
-                else:
-                    l_info["is_robot"] = np.array(False, dtype=np.bool_)
-            elif all(j_info["type"] == gs.JOINT_TYPE.FREE for j_info in link_j_infos):
-                l_info["is_robot"] = np.array(False, dtype=np.bool_)
-            else:
-                l_info["is_robot"] = np.array(True, dtype=np.bool_)
-                if l_info["parent_idx"] >= 0:
-                    l_infos[l_info["parent_idx"]]["is_robot"][()] = True
-
-        # Add (link, joints, geoms) tuples sequentially
-        for l_info, link_j_infos, link_g_infos in zip(l_infos, links_j_infos, links_g_infos):
-            if l_info["parent_idx"] < 0:
-                if morph.pos is not None or morph.quat is not None:
-                    gs.logger.info("Applying offset to base link's pose with user provided value in morph.")
-                    pos = np.asarray(l_info.get("pos", (0.0, 0.0, 0.0)))
-                    quat = np.asarray(l_info.get("quat", (1.0, 0.0, 0.0, 0.0)))
-                    if morph.pos is None:
-                        pos_offset = np.zeros((3,))
-                    else:
-                        pos_offset = np.asarray(morph.pos)
-                    if morph.quat is None:
-                        quat_offset = np.array((1.0, 0.0, 0.0, 0.0))
-                    else:
-                        quat_offset = np.asarray(morph.quat)
-                    l_info["pos"], l_info["quat"] = gu.transform_pos_quat_by_trans_quat(
-                        pos, quat, pos_offset, quat_offset
-                    )
-
-                for j_info in link_j_infos:
-                    if j_info["type"] == gs.JOINT_TYPE.FREE:
-                        # in this case, l_info['pos'] and l_info['quat'] are actually not used in solver,
-                        # but this initial value will be reflected
-                        j_info["init_qpos"] = np.concatenate([l_info["pos"], l_info["quat"]])
-
-            # Exclude joints with 0 dofs to align with Mujoco
-            link_j_infos = [j_info for j_info in link_j_infos if j_info["n_dofs"] > 0]
-
-            self._add_by_info(l_info, link_j_infos, link_g_infos, morph, surface)
-
-        # Add equality constraints sequentially
-        for eq_info in eqs_info:
-            self._add_equality(
-                name=eq_info["name"],
-                type=eq_info["type"],
-                objs_name=eq_info["objs_name"],
-                data=eq_info["data"],
-                sol_params=eq_info["sol_params"],
-            )
-
-    def _build(self):
+    @gs.assert_unbuilt
+    def _build(self) -> None:
         for link in self._links:
             link._build()
+        for joint in self.joints:
+            joint._build()
 
-        self._n_qs = self.n_qs
-        self._n_dofs = self.n_dofs
         self._is_built = True
 
-        self._geoms = self.geoms
-        self._vgeoms = self.vgeoms
-
-        self._init_jac_and_IK()
-
-    def _init_jac_and_IK(self):
-        if not self._requires_jac_and_IK:
-            return
-
-        if self.n_dofs == 0:
-            return
-
-        self._jacobian = ti.field(dtype=gs.ti_float, shape=self._solver._batch_shape((6, self.n_dofs)))
-
-        # compute joint limit in q space
-        q_limit_lower = []
-        q_limit_upper = []
+    def _destroy(self) -> None:
+        for link in self._links:
+            link._destroy()
         for joint in self.joints:
-            if joint.type == gs.JOINT_TYPE.FREE:
-                q_limit_lower.append(joint.dofs_limit[:3, 0])
-                q_limit_lower.append(-np.ones(4))  # quaternion lower bound
-                q_limit_upper.append(joint.dofs_limit[:3, 1])
-                q_limit_upper.append(np.ones(4))  # quaternion upper bound
-            elif joint.type == gs.JOINT_TYPE.FIXED:
-                pass
-            else:
-                q_limit_lower.append(joint.dofs_limit[:, 0])
-                q_limit_upper.append(joint.dofs_limit[:, 1])
-        self.q_limit = np.stack(
-            (np.concatenate(q_limit_lower), np.concatenate(q_limit_upper)), axis=0, dtype=gs.np_float
-        )
+            joint._destroy()
+        super()._destroy()
 
-        # for storing intermediate results
-        self._IK_n_tgts = self._solver._options.IK_max_targets
-        self._IK_error_dim = self._IK_n_tgts * 6
-        self._IK_mat = ti.field(
-            dtype=gs.ti_float, shape=self._solver._batch_shape((self._IK_error_dim, self._IK_error_dim))
-        )
-        self._IK_inv = ti.field(
-            dtype=gs.ti_float, shape=self._solver._batch_shape((self._IK_error_dim, self._IK_error_dim))
-        )
-        self._IK_L = ti.field(
-            dtype=gs.ti_float, shape=self._solver._batch_shape((self._IK_error_dim, self._IK_error_dim))
-        )
-        self._IK_U = ti.field(
-            dtype=gs.ti_float, shape=self._solver._batch_shape((self._IK_error_dim, self._IK_error_dim))
-        )
-        self._IK_y = ti.field(
-            dtype=gs.ti_float, shape=self._solver._batch_shape((self._IK_error_dim, self._IK_error_dim))
-        )
-        self._IK_qpos_orig = ti.field(dtype=gs.ti_float, shape=self._solver._batch_shape(self.n_qs))
-        self._IK_qpos_best = ti.field(dtype=gs.ti_float, shape=self._solver._batch_shape(self.n_qs))
-        self._IK_delta_qpos = ti.field(dtype=gs.ti_float, shape=self._solver._batch_shape(self.n_dofs))
-        self._IK_vec = ti.field(dtype=gs.ti_float, shape=self._solver._batch_shape(self._IK_error_dim))
-        self._IK_err_pose = ti.field(dtype=gs.ti_float, shape=self._solver._batch_shape(self._IK_error_dim))
-        self._IK_err_pose_best = ti.field(dtype=gs.ti_float, shape=self._solver._batch_shape(self._IK_error_dim))
-        self._IK_jacobian = ti.field(
-            dtype=gs.ti_float, shape=self._solver._batch_shape((self._IK_error_dim, self.n_dofs))
-        )
-        self._IK_jacobian_T = ti.field(
-            dtype=gs.ti_float, shape=self._solver._batch_shape((self.n_dofs, self._IK_error_dim))
-        )
+    def _create_joints(
+        self, j_descs: Sequence[RigidJointDescription], link_idx: int, joint_start: int
+    ) -> gs.List[RigidJoint]:
+        """Create the RigidJoint objects of one link from its described joints.
 
-    def _add_by_info(self, l_info, j_infos, g_infos, morph, surface):
-        if len(j_infos) > 1 and any(j_info["type"] in (gs.JOINT_TYPE.FREE, gs.JOINT_TYPE.FIXED) for j_info in j_infos):
-            raise ValueError(
-                "Compounding joints of types 'FREE' or 'FIXED' with any other joint on the same body not supported"
-            )
-
-        if isinstance(morph, gs.options.morphs.FileMorph) and morph.recompute_inertia:
-            l_info.update(inertial_pos=None, inertial_quat=None, inertial_i=None, inertial_mass=None)
-
-        parent_idx = l_info["parent_idx"]
-        if parent_idx >= 0:
-            parent_idx += self._link_start
-        root_idx = l_info.get("root_idx")
-        if root_idx is not None and root_idx >= 0:
-            root_idx += self._link_start
-
-        link = RigidLink(
-            entity=self,
-            name=l_info["name"],
-            idx=self.n_links + self._link_start,
-            joint_start=self.n_joints + self._joint_start,
-            n_joints=len(j_infos),
-            geom_start=self.n_geoms + self._geom_start,
-            cell_start=self.n_cells + self._cell_start,
-            vert_start=self.n_verts + self._vert_start,
-            face_start=self.n_faces + self._face_start,
-            edge_start=self.n_edges + self._edge_start,
-            verts_state_start=self.n_verts + self._verts_state_start,
-            vgeom_start=self.n_vgeoms + self._vgeom_start,
-            vvert_start=self.n_vverts + self._vvert_start,
-            vface_start=self.n_vfaces + self._vface_start,
-            pos=l_info["pos"],
-            quat=l_info["quat"],
-            inertial_pos=l_info.get("inertial_pos"),
-            inertial_quat=l_info.get("inertial_quat"),
-            inertial_i=l_info.get("inertial_i"),
-            inertial_mass=l_info.get("inertial_mass"),
-            parent_idx=parent_idx,
-            root_idx=root_idx,
-            invweight=l_info.get("invweight"),
-            visualize_contact=self.visualize_contact,
-        )
-        self._links.append(link)
-
+        Both '_add_link' overrides call this, so a kinematic and a rigid link build their joints the same way.
+        """
         joints = gs.List()
         self._joints.append(joints)
-        for j_info in j_infos:
-            n_dofs = j_info["n_dofs"]
-
-            sol_params = np.array(j_info.get("sol_params", gu.default_solver_params()), copy=True)
-            if (
-                len(sol_params.shape) == 2
-                and sol_params.shape[0] == 1
-                and (sol_params[0][3] >= 1.0 or sol_params[0][2] >= sol_params[0][3])
-            ):
-                gs.logger.warning(
-                    f"Joint {j_info['name']}'s sol_params {sol_params[0]} look not right, change to default."
+        for i_j_, j_desc in enumerate(j_descs):
+            if j_desc.dofs_motion_ang is None or j_desc.dofs_motion_vel is None:
+                gs.raise_exception(
+                    f"Joint '{j_desc.name}' holds {j_desc.n_dofs} degrees of freedom, whose motion axes the asset "
+                    "must describe."
                 )
-                sol_params = gu.default_solver_params()
-
-            dofs_motion_ang = j_info.get("dofs_motion_ang")
-            if dofs_motion_ang is None:
-                if n_dofs == 6:
-                    dofs_motion_ang = np.eye(6, 3, -3)
-                elif n_dofs == 0:
-                    dofs_motion_ang = np.zeros((0, 3))
-                else:
-                    assert False
-
-            dofs_motion_vel = j_info.get("dofs_motion_vel")
-            if dofs_motion_vel is None:
-                if n_dofs == 6:
-                    dofs_motion_vel = np.eye(6, 3)
-                elif n_dofs == 0:
-                    dofs_motion_vel = np.zeros((0, 3))
-                else:
-                    assert False
 
             joint = RigidJoint(
                 entity=self,
-                name=j_info["name"],
-                idx=self.n_joints + self._joint_start,
-                link_idx=link.idx,
+                idx=joint_start + i_j_,
+                link_idx=link_idx,
                 q_start=self.n_qs + self._q_start,
                 dof_start=self.n_dofs + self._dof_start,
-                n_qs=j_info["n_qs"],
-                n_dofs=n_dofs,
-                type=j_info["type"],
-                pos=j_info.get("pos", gu.zero_pos()),
-                quat=j_info.get("quat", gu.identity_quat()),
-                init_qpos=j_info.get("init_qpos", np.zeros(n_dofs)),
-                sol_params=sol_params,
-                dofs_motion_ang=dofs_motion_ang,
-                dofs_motion_vel=dofs_motion_vel,
-                dofs_limit=j_info.get("dofs_limit", np.tile([[-np.inf, np.inf]], [n_dofs, 1])),
-                dofs_invweight=j_info.get("dofs_invweight", np.zeros(n_dofs)),
-                dofs_frictionloss=j_info.get("dofs_frictionloss", np.zeros(n_dofs)),
-                dofs_stiffness=j_info.get("dofs_stiffness", np.zeros(n_dofs)),
-                dofs_damping=j_info.get("dofs_damping", np.zeros(n_dofs)),
-                dofs_armature=j_info.get("dofs_armature", np.zeros(n_dofs)),
-                dofs_kp=j_info.get("dofs_kp", np.zeros(n_dofs)),
-                dofs_kv=j_info.get("dofs_kv", np.zeros(n_dofs)),
-                dofs_force_range=j_info.get("dofs_force_range", np.tile([[-np.inf, np.inf]], [n_dofs, 1])),
+                desc=j_desc,
             )
             joints.append(joint)
+            self._n_qs += joint.n_qs
+            self._n_dofs += joint.n_dofs
 
-        # Separate collision from visual geometry for post-processing
-        cg_infos, vg_infos = [], []
-        for g_info in g_infos:
-            is_col = g_info["contype"] or g_info["conaffinity"]
-            if morph.collision and is_col:
-                cg_infos.append(g_info)
-            if morph.visualization and not is_col:
-                vg_infos.append(g_info)
+        return joints
 
-        # Post-process all collision meshes at once.
-        # Destroying the original geometries should be avoided if possible as it will change the way objects
-        # interact with the world due to only computing one contact point per convex geometry. The idea is to
-        # check if each geometry can be convexified independently without resorting on convex decomposition.
-        # If so, the original geometries are preserve. If not, then they are all merged as one. Following the
-        # same approach as before, the resulting geometry is convexify without resorting on convex decomposition
-        # if possible. Mergeing before falling back directly to convex decompositio is important as it gives one
-        # last chance to avoid it. Moreover, it tends to reduce the final number of collision geometries. In
-        # both cases, this improves runtime performance, numerical stability and compilation time.
-        if isinstance(morph, gs.options.morphs.FileMorph):
-            # Choose the appropriate convex decomposition error threshold depending on whether the link at hand
-            # is associated with a robot.
-            # The rational behind it is that performing convex decomposition for robots is mostly useless because
-            # the non-physical part that is added to the original geometries to convexify them are generally inside
-            # the mechanical structure and not interacting directly with the outer world. On top of that, not only
-            # iy increases the memory footprint and compilation time, but also the simulation speed (marginally).
-            if l_info["is_robot"]:
-                decompose_error_threshold = morph.decompose_robot_error_threshold
-            else:
-                decompose_error_threshold = morph.decompose_object_error_threshold
+    def _add_link(self, l_desc: KinematicLinkDescription) -> tuple[KinematicLink, gs.List[RigidJoint]]:
+        """Create one link from a description the resolution completed, with the joints and geoms it carries."""
+        parent_idx = l_desc.parent_idx
+        if parent_idx >= 0:
+            parent_idx += self._link_start
+        root_idx = l_desc.root_idx
+        if root_idx is not None and root_idx >= 0:
+            root_idx += self._link_start
+        link_idx = self.n_links + self._link_start
+        joint_start = self.n_joints + self._joint_start
 
-            cg_infos = mu.postprocess_collision_geoms(
-                cg_infos,
-                morph.decimate,
-                morph.decimate_face_num,
-                morph.decimate_aggressiveness,
-                morph.convexify,
-                decompose_error_threshold,
-                morph.coacd_options,
-            )
+        joints = self._create_joints(l_desc.joints, link_idx, joint_start)
 
-        # Randomize collision mesh colors. The is especially useful to check convex decomposition.
-        for g_info in cg_infos:
-            mesh = g_info["mesh"]
-            mesh.set_color((*np.random.rand(3), 0.7))
+        # Add child link
+        link = KinematicLink(
+            entity=self,
+            idx=link_idx,
+            parent_idx=parent_idx,
+            root_idx=root_idx,
+            joint_start=joint_start,
+            n_joints=len(l_desc.joints),
+            vgeom_start=self.n_vgeoms + self._vgeom_start,
+            vvert_start=self.n_vverts + self._vvert_start,
+            vface_start=self.n_vfaces + self._vface_start,
+            desc=l_desc,
+        )
+        self._links.append(link)
 
         # Add visual geometries
-        for g_info in vg_infos:
-            link._add_vgeom(
-                vmesh=g_info["vmesh"],
-                init_pos=g_info.get("pos", gu.zero_pos()),
-                init_quat=g_info.get("quat", gu.identity_quat()),
-            )
-
-        # Add collision geometries
-        for g_info in cg_infos:
-            friction = self.material.friction
-            if friction is None:
-                friction = g_info.get("friction", gu.default_friction())
-            link._add_geom(
-                mesh=g_info["mesh"],
-                init_pos=g_info.get("pos", gu.zero_pos()),
-                init_quat=g_info.get("quat", gu.identity_quat()),
-                type=g_info["type"],
-                friction=friction,
-                sol_params=g_info["sol_params"],
-                data=g_info.get("data"),
-                needs_coup=self.material.needs_coup,
-                contype=g_info["contype"],
-                conaffinity=g_info["conaffinity"],
-            )
+        for g_desc in l_desc.vgeoms:
+            link._add_vgeom(g_desc)
 
         return link, joints
 
-    def _add_equality(self, name, type, objs_name, data, sol_params):
-        objs_id = []
-        for obj_name in objs_name:
-            if type == gs.EQUALITY_TYPE.CONNECT:
-                obj_id = self.get_link(obj_name).idx
-            elif type == gs.EQUALITY_TYPE.JOINT:
-                obj_id = self.get_joint(obj_name).idx
-            elif type == gs.EQUALITY_TYPE.WELD:
-                obj_id = self.get_link(obj_name).idx
-            else:
-                gs.logger.warning(f"Equality type {type} not supported. Only CONNECT, JOINT, and WELD are supported.")
-            objs_id.append(obj_id)
+    @gs.assert_unbuilt
+    def attach(
+        self,
+        parent_entity: "KinematicEntity",
+        parent_link_name: str | None = None,
+        pos: Vec3FType | None = None,
+        quat: UnitVec4FType | None = None,
+    ) -> None:
+        """
+        Merge two entities to act as single one, by attaching the base link of this entity as a child of a given link of
+        another entity.
 
-        equality = RigidEquality(
-            entity=self,
-            name=name,
-            idx=self.n_equalities + self._equality_start,
-            type=type,
-            eq_obj1id=objs_id[0],
-            eq_obj2id=objs_id[1],
-            eq_data=data,
-            sol_params=sol_params,
+        The merged pair is simulated as one kinematic tree, whose degrees of freedom must form one contiguous range.
+        This method enforces it: instantiate attached entities consecutively, attach onto the last kinematic tree of a
+        multi-tree parent, and attach all children of an entity onto the same tree.
+
+        Parameters
+        ----------
+        parent_entity : genesis.Entity
+            The entity in the scene that will be a parent of kinematic tree.
+        parent_link_name : str
+            The name of the link in the parent entity to be linked. Default to the latest link the parent kinematic
+            tree.
+        pos : array_like, shape (3,), optional
+            Mounting position of this entity's base link relative to the parent link frame. If neither `pos` nor
+            `quat` is provided, the base link keeps its current local pose, i.e. the morph `pos` / `quat` this entity
+            was created with acts as the mounting transform. If only `quat` is provided, defaults to (0, 0, 0).
+        quat : array_like, shape (4,), optional
+            Mounting orientation (w, x, y, z) of this entity's base link relative to the parent link frame. If only
+            `pos` is provided, defaults to the identity quaternion. Providing `pos` and/or `quat` overrides the pose
+            inherited from the morph.
+        """
+        if self._is_attached:
+            gs.raise_exception("Entity already attached.")
+        if self._solver._requires_grad:
+            gs.raise_exception("Attach is not supported yet when requires_grad is True.")
+
+        is_mounting = pos is not None or quat is not None
+        if is_mounting:
+            mount_pos = gu.zero_pos() if pos is None else np.asarray(pos, dtype=gs.np_float)
+            mount_quat = gu.identity_quat() if quat is None else np.asarray(quat, dtype=gs.np_float)
+            if mount_pos.shape != (3,):
+                gs.raise_exception(f"Mounting 'pos' must have shape (3,), got {mount_pos.shape}.")
+            if mount_quat.shape != (4,):
+                gs.raise_exception(f"Mounting 'quat' must have shape (4,) (w, x, y, z), got {mount_quat.shape}.")
+            if np.linalg.norm(mount_quat) == 0.0:
+                gs.raise_exception("Mounting 'quat' cannot be a zero-length quaternion.")
+            mount_quat = gu.normalize(mount_quat)
+
+        if not isinstance(parent_entity, KinematicEntity):
+            gs.raise_exception("Parent entity must derive from 'KinematicEntity'.")
+
+        if parent_entity is self:
+            gs.raise_exception("Cannot attach entity to itself.")
+
+        # The attach merges the pair into one kinematic tree. A tree is numbered within the solver that simulates
+        # it, so one solver must simulate both entities.
+        if parent_entity.solver is not self._solver:
+            gs.raise_exception(
+                f"Parent entity is simulated by '{type(parent_entity.solver).__name__}' while this entity is "
+                f"simulated by '{type(self._solver).__name__}'. Attaching across solvers is not supported."
+            )
+
+        if parent_entity.idx > self.idx:
+            gs.raise_exception("Parent entity must be instantiated before child entity.")
+
+        # Attaching reshapes the kinematic tree, but the post-build pass that anchors each heterogeneous variant's
+        # inertia and frame runs per free root and cannot follow a reparented (or absorbed) base link.
+        if self._is_heterogeneous or parent_entity._is_heterogeneous:
+            gs.raise_exception("Attaching heterogeneous entities is not supported.")
+
+        # Check if base link was fixed but no longer is
+        base_link = self.links[0]
+        parent_link = parent_entity.get_link(parent_link_name)
+        if base_link.is_fixed and not parent_link.is_fixed:
+            if not self._batch_fixed_verts:
+                gs.raise_exception(
+                    "Attaching fixed-based entity to parent link requires setting Morph option 'batch_fixed_verts=True'."
+                )
+
+        # The merged kinematic tree must keep contiguous DOFs (each mass block is processed as one interval), so every
+        # DOF-carrying link numbered between the target tree's root and this entity must already belong to that tree.
+        # Each violation cause gets its own actionable error.
+        root_link = self._solver.links[parent_link.root_idx]
+        for link in self._solver.links[root_link.idx + 1 : self.link_start]:
+            if link.n_dofs == 0 or link.root_idx == root_link.idx:
+                continue
+            foreign_root_link = self._solver.links[link.root_idx]
+            if foreign_root_link.entity is root_link.entity:
+                is_foreign_tree_merged = any(
+                    other_link.root_idx == link.root_idx and other_link.entity is not foreign_root_link.entity
+                    for other_link in self._solver.links[link.root_idx :]
+                )
+                if is_foreign_tree_merged:
+                    gs.raise_exception(
+                        "Attaching entities onto different kinematic trees of the same parent entity is not "
+                        "supported. Load the parent's trees as separate entities."
+                    )
+                gs.raise_exception(
+                    "Attaching an entity onto a kinematic tree that is not the last one declared in its file is not "
+                    "supported. Declare the attached-onto tree last, or load the file's other trees as separate "
+                    "entities."
+                )
+            gs.raise_exception(
+                "Creating entities between attached entities is not supported. Instantiate attached entities "
+                "consecutively."
+            )
+
+        # The base joints are removed rather than the world link, which would move its fixed geometries to the parent
+        # link and alter the parent entity. The joints, dofs and qs of every later entity shift down accordingly.
+        if not base_link.is_fixed:
+            n_base_joints = base_link.n_joints
+            n_base_dofs = base_link.n_dofs
+            n_base_qs = base_link.n_qs
+
+            base_link._n_joints = 0
+            self._joints[0].clear()
+            self._n_qs -= n_base_qs
+            self._n_dofs -= n_base_dofs
+            del self._solver._joints[self.joint_start : self.joint_start + n_base_joints]
+            self._solver._n_qs -= n_base_qs
+            self._solver._n_dofs -= n_base_dofs
+            # Indexed within the solver, since a scene index counts the entities of every solver.
+            for entity in self._solver.entities[(self._idx_in_solver + 1) :]:
+                entity._joint_start -= n_base_joints
+                entity._dof_start -= n_base_dofs
+                entity._q_start -= n_base_qs
+            for joint in self._solver.joints[self.joint_start :]:
+                joint._idx -= n_base_joints
+                joint._dof_start -= n_base_dofs
+                joint._q_start -= n_base_qs
+            for link in self._solver.links[(self.link_start + 1) :]:
+                link._joint_start -= n_base_joints
+
+            # Joint-equality constraints (e.g. mimic joints) reference joints by global index, which must stay
+            # aligned with the dense joint ordering. Shift those references in lockstep with the joint re-indexing
+            # above. Link-based equalities (connect/weld) are unaffected since no link is removed here.
+            removed_joints_end = self.joint_start + n_base_joints
+            for equality in self._solver.equalities:
+                if equality.type == gs.EQUALITY_TYPE.JOINT:
+                    if equality._eq_obj1id >= removed_joints_end:
+                        equality._eq_obj1id -= n_base_joints
+                    if equality._eq_obj2id >= removed_joints_end:
+                        equality._eq_obj2id -= n_base_joints
+
+        # Overwrite parent link
+        base_link._parent_idx = parent_link.idx
+
+        # Re-root every link hanging from this entity's base link - scene-wide, because entities previously attached
+        # into this one already share its root and must follow it (chained attaches may run in any order). The trees
+        # hanging from the base link follow too, their parent moving from now on (see root_idx in rigid/data.py), while
+        # the trees of the same file without parent keep their own root. A link is fixed when its own joints and every
+        # joint above it are fixed, the base link's being gone, so the flag follows the parent link's down the tree,
+        # which the link order walks parents first.
+        links_hanging_idx = {base_link.idx}
+        for link in self._solver.links:
+            if link.root_idx == base_link.idx or link.parent_idx in links_hanging_idx:
+                links_hanging_idx.add(link.idx)
+                link._root_idx = parent_link.root_idx
+                link._is_fixed = self._solver.links[link.parent_idx].is_fixed and all(
+                    joint.type is gs.JOINT_TYPE.FIXED for joint in link.joints
+                )
+
+                # The attach moves this link into another kinematic tree, so its old tree's inverse weight no longer
+                # applies. The sentinel makes the solver recompute it during its refresh.
+                link.desc.invweight = np.full((2,), fill_value=-1.0, dtype=gs.np_float)
+
+        # The anchor of an aligned free root is the center of mass and principal axes of the body the build described,
+        # and the attached links now extend that body. Its frame and qpos stay where they are, so the anchor stops
+        # standing for the body: the mass block keeps its off-diagonal terms and the midpoint pass turns the body about
+        # its actual center of mass (see '_init_tree_fields' and 'func_is_midpoint_aligned').
+        root_link.desc.is_aligned = False
+
+        # Apply the explicit mounting transform. Forward kinematics interprets the base link's local pose relative to
+        # its (new) parent link, so overwriting it here mounts the entity at (pos, quat) in the parent link frame.
+        # Compose with the morph frame offset exactly as '_align_link' does for the morph pose at load time, so the
+        # relative pose getters keep stripping the offset correctly.
+        if is_mounting:
+            base_link.desc.pos, base_link.desc.quat = gu.transform_pos_quat_by_trans_quat(
+                base_link.desc.offset_pos, base_link.desc.offset_quat, mount_pos, mount_quat
+            )
+
+        self._desc.attachment = KinematicAttachmentDescription(
+            entity_name=parent_entity.name, link_name=parent_link.name
         )
-        self._equalities.append(equality)
-        return equality
+        self._is_attached = True
+
+    # ------------------------------------------------------------------------------------
+    # ---------------------------------- control & io ------------------------------------
+    # ------------------------------------------------------------------------------------
+
+    def get_joint(self, name=None, uid=None):
+        """
+        Get a RigidJoint object by name or uid.
+
+        Parameters
+        ----------
+        name : str, optional
+            The name of the joint. Defaults to None.
+        uid : str, optional
+            The uid of the joint. This can be a substring of the joint's uid. Defaults to None.
+
+        Returns
+        -------
+        joint : RigidJoint
+            The joint object.
+        """
+
+        if name is not None:
+            for joint in self.joints:
+                if joint.name == name:
+                    return joint
+            gs.raise_exception(
+                f"Joint not found for name: {name}. Available joint names: {[joint.name for joint in self.joints]}."
+            )
+
+        elif uid is not None:
+            for joint in self.joints:
+                if uid in str(joint.uid):
+                    return joint
+            gs.raise_exception(f"Joint not found for uid: {uid}.")
+
+        else:
+            gs.raise_exception("Neither `name` nor `uid` is provided.")
+
+    def get_link(self, name=None, uid=None):
+        """
+        Get a RigidLink object by name or uid.
+
+        Parameters
+        ----------
+        name : str, optional
+            The name of the link. Defaults to None.
+        uid : str, optional
+            The uid of the link. This can be a substring of the link's uid. Defaults to None.
+
+        Returns
+        -------
+        link : RigidLink
+            The link object.
+        """
+
+        if name is not None:
+            for link in self._links:
+                if link.name == name:
+                    return link
+            gs.raise_exception(
+                f"Link not found for name: {name}. Available link names: {[link.name for link in self._links]}."
+            )
+
+        elif uid is not None:
+            for link in self._links:
+                if uid in str(link.uid):
+                    return link
+            gs.raise_exception(f"Link not found for uid: {uid}.")
+
+        else:
+            gs.raise_exception("Neither `name` nor `uid` is provided.")
+
+    @gs.assert_built
+    def get_pos(self, envs_idx=None, *, relative=True):
+        """
+        Returns position of the entity's base link.
+
+        Parameters
+        ----------
+        envs_idx : None | array_like, optional
+            The indices of the environments. If None, all environments will be considered. Defaults to None.
+        relative : bool, optional
+            Whether to report the position of the authored link origin rather than of the internal link origin used by
+            the solver. The internal link origin is the authored one moved by the morph 'offset_pos' / 'offset_quat'
+            and, on a free root link with 'align=True', by the inertial alignment. Defaults to True.
+
+        Returns
+        -------
+        pos : torch.Tensor, shape (3,) or (n_envs, 3)
+            The position of the entity's base link.
+        """
+        return self._solver.get_links_pos(self.base_link_idx, envs_idx, relative=relative)[..., 0, :]
+
+    @gs.assert_built
+    def get_quat(self, envs_idx=None, *, relative=True):
+        """
+        Returns quaternion of the entity's base link.
+
+        Parameters
+        ----------
+        envs_idx : None | array_like, optional
+            The indices of the environments. If None, all environments will be considered. Defaults to None.
+        relative : bool, optional
+            Whether to report the orientation of the authored link origin rather than of the internal link origin used
+            by the solver. The internal link origin is the authored one moved by the morph 'offset_pos' / 'offset_quat'
+            and, on a free root link with 'align=True', by the inertial alignment. Defaults to True.
+
+        Returns
+        -------
+        quat : torch.Tensor, shape (4,) or (n_envs, 4)
+            The quaternion of the entity's base link.
+        """
+        return self._solver.get_links_quat(self.base_link_idx, envs_idx, relative=relative)[..., 0, :]
+
+    @gs.assert_built
+    def get_vel(self, envs_idx=None, *, relative=True):
+        """
+        Returns linear velocity of the entity's base link.
+
+        Parameters
+        ----------
+        envs_idx : None | array_like, optional
+            The indices of the environments. If None, all environments will be considered. Defaults to None.
+        relative : bool, optional
+            Whether to report the velocity of the authored link origin rather than of the internal link origin used by
+            the solver. The internal link origin is the authored one moved by the world-frame vector 'd'. That
+            displacement composes the morph 'offset_pos' / 'offset_quat' and, on a free root link with 'align=True', the
+            inertial alignment. Both readings are expressed in world coordinates and differ by the transport 'omega x
+            d'. Defaults to True.
+
+        Returns
+        -------
+        vel : torch.Tensor, shape (3,) or (n_envs, 3)
+            The linear velocity of the entity's base link.
+        """
+        return self._solver.get_links_vel(self.base_link_idx, envs_idx, relative=relative)[..., 0, :]
+
+    @gs.assert_built
+    def get_ang(self, envs_idx=None):
+        """
+        Returns angular velocity of the entity's base link.
+
+        Parameters
+        ----------
+        envs_idx : None | array_like, optional
+            The indices of the environments. If None, all environments will be considered. Defaults to None.
+
+        Returns
+        -------
+        ang : torch.Tensor, shape (3,) or (n_envs, 3)
+            The angular velocity of the entity's base link.
+        """
+        return self._solver.get_links_ang(self.base_link_idx, envs_idx)[..., 0, :]
+
+    @gs.assert_built
+    def get_links_pos(self, links_idx_local=None, envs_idx=None, *, relative=True):
+        """
+        Returns the position of a given reference point for all the entity's links.
+
+        Parameters
+        ----------
+        links_idx_local : None | array_like
+            The indices of the links. Defaults to None.
+        envs_idx : None | array_like, optional
+            The indices of the environments. If None, all environments will be considered. Defaults to None.
+        relative : bool, optional
+            Whether to report the position of the authored link origin, which is where the morph 'pos' placed it, rather
+            than of the internal link origin used by the solver. The internal link origin is the authored one moved by
+            the morph 'offset_pos' / 'offset_quat' and, on a free root link with 'align=True', by the inertial
+            alignment. Defaults to True.
+
+        Returns
+        -------
+        pos : torch.Tensor, shape (n_links, 3) or (n_envs, n_links, 3)
+            The position of all the entity's links.
+        """
+        links_idx = self._get_global_idx(links_idx_local, self.n_links, self._link_start, unsafe=True)
+        return self._solver.get_links_pos(links_idx, envs_idx, relative=relative)
+
+    @gs.assert_built
+    def get_links_quat(self, links_idx_local=None, envs_idx=None, *, relative=True):
+        """
+        Returns quaternion of all the entity's links.
+
+        Parameters
+        ----------
+        links_idx_local : None | array_like
+            The indices of the links. Defaults to None.
+        envs_idx : None | array_like, optional
+            The indices of the environments. If None, all environments will be considered. Defaults to None.
+        relative : bool, optional
+            Whether to report the orientation of the authored link origin, which is where the morph 'quat' / 'euler'
+            placed it, rather than of the internal link origin used by the solver. The internal link origin is the
+            authored one moved by the morph 'offset_pos' / 'offset_quat' and, on a free root link with 'align=True', by
+            the inertial alignment. Defaults to True.
+
+        Returns
+        -------
+        quat : torch.Tensor, shape (n_links, 4) or (n_envs, n_links, 4)
+            The quaternion of all the entity's links.
+        """
+        links_idx = self._get_global_idx(links_idx_local, self.n_links, self._link_start, unsafe=True)
+        return self._solver.get_links_quat(links_idx, envs_idx, relative=relative)
+
+    @gs.assert_built
+    def get_vAABB(self, envs_idx=None):
+        """
+        Get the axis-aligned bounding box (AABB) of the entity in world frame by aggregating all the visual
+        geometries associated with this entity.
+
+        Parameters
+        ----------
+        envs_idx : None | array_like, optional
+            The indices of the environments. If None, all environments will be considered. Defaults to None.
+
+        Returns
+        -------
+        aabb : torch.Tensor, shape (2, 3) or (n_envs, 2, 3)
+            The AABB of the entity, where `[:, 0] = min_corner (x_min, y_min, z_min)` and
+            `[:, 1] = max_corner (x_max, y_max, z_max)`.
+        """
+        if self.n_vgeoms == 0:
+            gs.raise_exception("Entity has no visual geometries.")
+
+        # For heterogeneous entities, compute AABB per-environment respecting active_envs_idx
+        if self._is_heterogeneous:
+            envs_idx = self._solver.sim.sanitize_envs_idx(envs_idx)
+            n_envs = len(envs_idx)
+            aabb_min = torch.full((n_envs, 3), float("inf"), dtype=gs.tc_float, device=gs.device)
+            aabb_max = torch.full((n_envs, 3), float("-inf"), dtype=gs.tc_float, device=gs.device)
+            for vgeom in self.vgeoms:
+                vgeom_aabb = vgeom.get_vAABB(envs_idx)
+                active_envs_mask = vgeom.active_envs_mask[envs_idx] if vgeom.active_envs_mask is not None else ()
+                aabb_min[active_envs_mask] = torch.minimum(aabb_min[active_envs_mask], vgeom_aabb[active_envs_mask, 0])
+                aabb_max[active_envs_mask] = torch.maximum(aabb_max[active_envs_mask], vgeom_aabb[active_envs_mask, 1])
+            return torch.stack((aabb_min, aabb_max), dim=-2)
+
+        aabbs = torch.stack([vgeom.get_vAABB(envs_idx) for vgeom in self._vgeoms], dim=-3)
+        return torch.stack((aabbs[..., 0, :].min(dim=-2).values, aabbs[..., 1, :].max(dim=-2).values), dim=-2)
+
+    @gs.assert_built
+    def get_links_vel(self, links_idx_local=None, envs_idx=None, *, relative=True):
+        """
+        Returns linear velocity of all the entity's links expressed at a given reference position in world coordinates.
+
+        Parameters
+        ----------
+        links_idx_local : None | array_like
+            The indices of the links. Defaults to None.
+        envs_idx : None | array_like, optional
+            The indices of the environments. If None, all environments will be considered. Defaults to None.
+        relative : bool, optional
+            Whether to report the velocity of the authored link origin rather than of the internal link origin used by
+            the solver. The internal link origin is the authored one moved by the world-frame vector 'd'. That
+            displacement composes the morph 'offset_pos' / 'offset_quat' and, on a free root link with 'align=True', the
+            inertial alignment. Both readings are expressed in world coordinates and differ by the transport 'omega x
+            d'. Defaults to True.
+
+        Returns
+        -------
+        vel : torch.Tensor, shape (n_links, 3) or (n_envs, n_links, 3)
+            The linear velocity of all the entity's links.
+        """
+        links_idx = self._get_global_idx(links_idx_local, self.n_links, self._link_start, unsafe=True)
+        return self._solver.get_links_vel(links_idx, envs_idx, relative=relative)
+
+    @gs.assert_built
+    def get_links_ang(self, links_idx_local=None, envs_idx=None):
+        """
+        Returns angular velocity of all the entity's links in world coordinates.
+
+        Parameters
+        ----------
+        links_idx_local : None | array_like
+            The indices of the links. Defaults to None.
+        envs_idx : None | array_like, optional
+            The indices of the environments. If None, all environments will be considered. Defaults to None.
+
+        Returns
+        -------
+        ang : torch.Tensor, shape (n_links, 3) or (n_envs, n_links, 3)
+            The angular velocity of all the entity's links.
+        """
+        links_idx = self._get_global_idx(links_idx_local, self.n_links, self._link_start, unsafe=True)
+        return self._solver.get_links_ang(links_idx, envs_idx)
+
+    @gs.assert_built
+    def set_pos(self, pos, envs_idx=None, *, zero_velocity=False, relative=True):
+        """
+        Set position of the entity's base link.
+
+        Parameters
+        ----------
+        pos : array_like
+            The position to set.
+        envs_idx : None | array_like, optional
+            The indices of the environments. If None, all environments will be considered. Defaults to None.
+        zero_velocity : bool, optional
+            Whether to zero the velocity of all the entity's dofs. Defaults to False.
+        relative : bool, optional
+            Whether 'pos' places the authored link origin rather than directly the internal link origin used by the
+            solver. The internal link origin is the authored one moved by the morph 'offset_pos' / 'offset_quat' and, on
+            a free root link with 'align=True', by the inertial alignment. Defaults to True.
+        """
+        # Throw exception in entity no longer has a "true" base link becaused it has attached
+        if self._is_attached:
+            gs.raise_exception("Impossible to set position of an entity that has been attached.")
+        if zero_velocity:
+            self.zero_all_dofs_velocity(envs_idx=envs_idx)
+        self._solver.set_base_links_pos(pos, self.base_link_idx, envs_idx, relative=relative)
+
+    @gs.assert_built
+    def set_quat(self, quat, envs_idx=None, *, zero_velocity=False, relative=True):
+        """
+        Set quaternion of the entity's base link.
+
+        Parameters
+        ----------
+        quat : array_like
+            The quaternion to set.
+        envs_idx : None | array_like, optional
+            The indices of the environments. If None, all environments will be considered. Defaults to None.
+        zero_velocity : bool, optional
+            Whether to zero the velocity of all the entity's dofs. Defaults to False.
+        relative : bool, optional
+            Whether 'quat' orients the authored link origin rather than directly the internal link origin used by the
+            solver. The internal link origin is the authored one moved by the morph 'offset_pos' / 'offset_quat' and, on
+            a free root link with 'align=True', by the inertial alignment. Defaults to True.
+        """
+        if self._is_attached:
+            gs.raise_exception("Impossible to set position of an entity that has been attached.")
+        if zero_velocity:
+            self.zero_all_dofs_velocity(envs_idx=envs_idx)
+        self._solver.set_base_links_quat(quat, self.base_link_idx, envs_idx, relative=relative)
+
+    @gs.assert_built
+    def set_qpos(self, qpos, qs_idx_local=None, envs_idx=None, *, zero_velocity=False):
+        """
+        Set the entity's qpos.
+
+        Parameters
+        ----------
+        qpos : array_like
+            The qpos to set.
+        qs_idx_local : None | array_like, optional
+            The indices of the qpos to set. If None, all qpos will be set. Note that here this uses the local `q_idx`,
+            not the scene-level one. Defaults to None.
+        envs_idx : None | array_like, optional
+            The indices of the environments. If None, all environments will be considered. Defaults to None.
+        zero_velocity : bool, optional
+            Whether to zero the velocity of all the entity's dofs. Defaults to False.
+        """
+        qs_idx = self._get_global_idx(qs_idx_local, self.n_qs, self._q_start, unsafe=True)
+        if zero_velocity:
+            self.zero_all_dofs_velocity(envs_idx=envs_idx)
+        self._solver.set_qpos(qpos, qs_idx, envs_idx)
+
+    @gs.assert_built
+    def set_dofs_velocity(self, velocity=None, dofs_idx_local=None, envs_idx=None):
+        """
+        Set the entity's dofs' velocity.
+
+        Parameters
+        ----------
+        velocity : array_like | None
+            The velocity to set. Zero if not specified.
+        dofs_idx_local : None | array_like, optional
+            The indices of the dofs to set. If None, all dofs will be set. Note that here this uses the local `q_idx`, not the scene-level one. Defaults to None.
+        envs_idx : None | array_like, optional
+            The indices of the environments. If None, all environments will be considered. Defaults to None.
+        """
+        dofs_idx = self._get_global_idx(dofs_idx_local, self.n_dofs, self._dof_start, unsafe=True)
+        self._solver.set_dofs_velocity(velocity, dofs_idx, envs_idx)
+
+    @gs.assert_built
+    def set_dofs_position(self, position, dofs_idx_local=None, envs_idx=None, *, zero_velocity=False):
+        """
+        Set the entity's dofs' position.
+
+        Parameters
+        ----------
+        position : array_like
+            The position to set.
+        dofs_idx_local : None | array_like, optional
+            The indices of the dofs to set. If None, all dofs will be set. Note that here this uses the local `q_idx`,
+            not the scene-level one. Defaults to None.
+        envs_idx : None | array_like, optional
+            The indices of the environments. If None, all environments will be considered. Defaults to None.
+        zero_velocity : bool, optional
+            Whether to zero the velocity of all the entity's dofs. Defaults to False.
+        """
+        if zero_velocity:
+            self.zero_all_dofs_velocity(envs_idx=envs_idx)
+        dofs_idx = self._get_global_idx(dofs_idx_local, self.n_dofs, self._dof_start, unsafe=True)
+        self._solver.set_dofs_position(position, dofs_idx, envs_idx)
+
+    @gs.assert_built
+    def get_qpos(self, qs_idx_local=None, envs_idx=None):
+        """
+        Get the entity's qpos.
+
+        For a free joint, the qpos holds the world-frame pose of the (solver) link origin: it is the raw generalized
+        coordinate and is never expressed in the user/offset frame, unlike the relative `get_pos`/`get_quat`.
+
+        Parameters
+        ----------
+        qs_idx_local : None | array_like, optional
+            The indices of the qpos to get. If None, all qpos will be returned. Note that here this uses the local `q_idx`, not the scene-level one. Defaults to None.
+        envs_idx : None | array_like, optional
+            The indices of the environments. If None, all environments will be considered. Defaults to None.
+
+        Returns
+        -------
+        qpos : torch.Tensor, shape (n_qs,) or (n_envs, n_qs)
+            The entity's qpos.
+        """
+        qs_idx = self._get_global_idx(qs_idx_local, self.n_qs, self._q_start, unsafe=True)
+        return self._solver.get_qpos(qs_idx, envs_idx)
+
+    @gs.assert_built
+    def get_dofs_velocity(self, dofs_idx_local=None, envs_idx=None):
+        """
+        Get the entity's dofs' velocity.
+
+        Parameters
+        ----------
+        dofs_idx_local : None | array_like, optional
+            The indices of the dofs to get. If None, all dofs will be returned. Note that here this uses the local `q_idx`, not the scene-level one. Defaults to None.
+        envs_idx : None | array_like, optional
+            The indices of the environments. If None, all environments will be considered. Defaults to None.
+
+        Returns
+        -------
+        velocity : torch.Tensor, shape (n_dofs,) or (n_envs, n_dofs)
+            The entity's dofs' velocity.
+        """
+        dofs_idx = self._get_global_idx(dofs_idx_local, self.n_dofs, self._dof_start, unsafe=True)
+        return self._solver.get_dofs_velocity(dofs_idx, envs_idx)
+
+    @gs.assert_built
+    def get_dofs_position(self, dofs_idx_local=None, envs_idx=None):
+        """
+        Get the entity's dofs' position.
+
+        Parameters
+        ----------
+        dofs_idx_local : None | array_like, optional
+            The indices of the dofs to get. If None, all dofs will be returned. Note that here this uses the local `q_idx`, not the scene-level one. Defaults to None.
+        envs_idx : None | array_like, optional
+            The indices of the environments. If None, all environments will be considered. Defaults to None.
+
+        Returns
+        -------
+        position : torch.Tensor, shape (n_dofs,) or (n_envs, n_dofs)
+            The entity's dofs' position.
+        """
+        dofs_idx = self._get_global_idx(dofs_idx_local, self.n_dofs, self._dof_start, unsafe=True)
+        return self._solver.get_dofs_position(dofs_idx, envs_idx)
+
+    @gs.assert_built
+    def get_dofs_limit(self, dofs_idx_local=None, envs_idx=None):
+        """
+        Get the positional limits (min and max) for the entity's dofs.
+
+        Parameters
+        ----------
+        dofs_idx_local : None | array_like, optional
+            The indices of the dofs to get. If None, all dofs will be returned. Note that here this uses the local `q_idx`, not the scene-level one. Defaults to None.
+        envs_idx : None | array_like, optional
+            The indices of the environments. If None, all environments will be considered. Defaults to None.
+
+        Returns
+        -------
+        lower_limit : torch.Tensor, shape (n_dofs,) or (n_envs, n_dofs)
+            The lower limit of the positional limits for the entity's dofs.
+        upper_limit : torch.Tensor, shape (n_dofs,) or (n_envs, n_dofs)
+            The upper limit of the positional limits for the entity's dofs.
+        """
+        dofs_idx = self._get_global_idx(dofs_idx_local, self.n_dofs, self._dof_start, unsafe=True)
+        return self._solver.get_dofs_limit(dofs_idx, envs_idx)
+
+    @gs.assert_built
+    def zero_all_dofs_velocity(self, envs_idx=None):
+        """
+        Zero the velocity of all the entity's dofs.
+
+        Parameters
+        ----------
+        envs_idx : None | array_like, optional
+            The indices of the environments. If None, all environments will be considered. Defaults to None.
+        """
+        self.set_dofs_velocity(None, slice(0, self._n_dofs), envs_idx)
+
+    # ------------------------------------------------------------------------------------
+    # --------------------------------- naming methods -----------------------------------
+    # ------------------------------------------------------------------------------------
+
+    def _get_morph_identifier(self) -> str:
+        if self._is_heterogeneous:
+            return "heterogeneous"
+        return self._morph._identifier()
+
+    # ------------------------------------------------------------------------------------
+    # ----------------------------------- properties -------------------------------------
+    # ------------------------------------------------------------------------------------
+
+    @property
+    def is_attached(self):
+        """
+        Whether this rigid entity has already been attached to another one.
+        """
+        return self._is_attached
+
+    @property
+    def init_qpos(self):
+        """The initial qpos of the entity."""
+        if self.joints:
+            return np.concatenate([joint.init_qpos for joint in self.joints])
+        return np.array([])
+
+    @property
+    def n_qs(self) -> int:
+        """The number of `q` (generalized coordinates) of the entity."""
+        return self._n_qs
+
+    @property
+    def n_links(self):
+        """The number of `RigidLink` in the entity."""
+        return len(self._links)
+
+    @property
+    def morph(self):
+        """The morph of the entity.
+
+        Raises an exception for heterogeneous entities, which have multiple morph variants: use morphs for all
+        variants, or main_morph for the first one.
+        """
+        if self._is_heterogeneous:
+            gs.raise_exception(
+                "Heterogeneous entities have multiple morph variants. Use `.morphs` for all variants, "
+                "or `.main_morph` only when explicitly using the first variant."
+            )
+        return self._morph
+
+    @property
+    def main_morph(self):
+        """The main morph of the entity (first morph for heterogeneous entities)."""
+        return self._morph
+
+    @property
+    def morphs(self):
+        """All morphs of the entity (main morph + heterogeneous variants if any)."""
+        return gs.List((self._morph, *self._morph_heterogeneous))
+
+    @property
+    def desc(self) -> KinematicEntityDescription:
+        """The description this entity was built from, holding the values its resolution decided.
+
+        Every link and constraint was built from one of the descriptions here and keeps it, so a change made
+        through either is visible here.
+        """
+        return self._desc
+
+    def _repr_morph(self):
+        if self._is_heterogeneous:
+            return f"{len(self.morphs)} morph variants"
+        return f"{self.main_morph}"
+
+    @property
+    def n_joints(self):
+        """The number of `RigidJoint` in the entity."""
+        return sum(map(len, self._joints))
+
+    @property
+    def n_dofs(self) -> int:
+        """The number of degrees of freedom (DOFs) of the entity."""
+        return self._n_dofs
+
+    @property
+    def n_vgeoms(self):
+        """The number of vgeoms (visual geoms - `RigidVisGeom`) in the entity."""
+        return sum(link.n_vgeoms for link in self._links)
+
+    @property
+    def n_vverts(self):
+        """The number of vverts (visual vertices, from vgeoms) in the entity."""
+        return sum([link.n_vverts for link in self._links])
+
+    @property
+    def n_vfaces(self):
+        """The number of vfaces (visual faces, from vgeoms) in the entity."""
+        return sum([link.n_vfaces for link in self._links])
+
+    @property
+    def base_link_idx(self):
+        """The index of the entity's base link in the scene."""
+        return self._link_start
+
+    @property
+    def link_start(self):
+        """The index of the entity's first RigidLink in the scene."""
+        return self._link_start
+
+    @property
+    def link_end(self):
+        """The index of the entity's last RigidLink in the scene *plus one*."""
+        return self._link_start + self.n_links
+
+    @property
+    def joint_start(self):
+        """The index of the entity's first RigidJoint in the scene."""
+        return self._joint_start
+
+    @property
+    def joint_end(self):
+        """The index of the entity's last RigidJoint in the scene *plus one*."""
+        return self._joint_start + self.n_joints
+
+    @property
+    def dof_start(self):
+        """The index of the entity's first degree of freedom (DOF) in the scene."""
+        return self._dof_start
+
+    @property
+    def dof_end(self):
+        """The index of the entity's last degree of freedom (DOF) in the scene *plus one*."""
+        return self._dof_start + self.n_dofs
+
+    @property
+    def vvert_start(self):
+        """The index of the entity's first `vvert` (visual vertex) in the scene."""
+        return self._vvert_start
+
+    @property
+    def vface_start(self):
+        """The index of the entity's first `vface` (visual face) in the scene."""
+        return self._vface_start
+
+    @property
+    def q_start(self):
+        """The index of the entity's first `q` (generalized coordinates) in the scene."""
+        return self._q_start
+
+    @property
+    def q_end(self):
+        """The index of the entity's last `q` (generalized coordinates) in the scene *plus one*."""
+        return self._q_start + self.n_qs
+
+    @property
+    def vgeoms(self) -> gs.List[RigidVisGeom]:
+        """The list of visual geoms (`RigidVisGeom`) in the entity, as a copy."""
+        return gs.List(self._vgeoms)
+
+    @overload
+    def set_vverts(self, vverts: "np.typing.ArrayLike", envs_idx: "IndexType | None" = None) -> None: ...
+
+    @overload
+    def set_vverts(
+        self,
+        vverts: None = None,
+        envs_idx: "IndexType | None" = None,
+        *,
+        variant: "int | str | Sequence[int | str] | None" = None,
+    ) -> None: ...
+
+    @gs.assert_built
+    def set_vverts(
+        self,
+        vverts: "np.typing.ArrayLike | None" = None,
+        envs_idx: "IndexType | None" = None,
+        *,
+        variant: "int | str | Sequence[int | str] | None" = None,
+    ) -> None:
+        """Write the batched variant of the DynamicVertices of the visual geom of this entity and show it, or show one
+        of its variants, giving both raising.
+
+        The entity holds a single visual geom, whose 'set_vverts' this is (see ``RigidVisGeom.set_vverts``).
+        """
+        if len(self._vgeoms) != 1:
+            gs.raise_exception(
+                f"'entity.set_vverts' requires an entity with a single visual geom, got {len(self._vgeoms)}. Use "
+                "'vgeom.set_vverts' of its visual geoms instead."
+            )
+        self._vgeoms[0].set_vverts(vverts, envs_idx, variant=variant)
+
+    @gs.assert_built
+    def get_vverts(self, envs_idx: "IndexType | None" = None) -> torch.Tensor:
+        """Return a copy of the world position of the vertices of the visual geoms of this entity, as drawn.
+
+        The vertices of the visual geoms follow one another in their order (see ``RigidVisGeom.get_vverts``).
+        """
+        tensor = self._solver.render_context.get_vverts(self._vgeoms, envs_idx)
+        return tensor[0] if self._solver.n_envs == 0 else tensor
+
+    @property
+    def links(self) -> gs.List[RigidLink]:
+        """The list of links (`RigidLink`) in the entity, as a copy."""
+        return gs.List(self._links)
+
+    @property
+    def joints(self) -> list[RigidJoint]:
+        """The list of joints (`RigidJoint`) in the entity."""
+        return gs.List(chain.from_iterable(self._joints))
+
+    @property
+    def joints_by_links(self):
+        """The list of joints (`RigidJoint`) in the entity grouped by parent links."""
+        return self._joints
+
+    @property
+    def base_link(self) -> RigidLink:
+        """The base link of the entity"""
+        return self._links[0]
+
+    @property
+    def base_joint(self) -> RigidJoint:
+        """The base joint of the entity"""
+        return self._joints[0][0]
 
     # ------------------------------------------------------------------------------------
     # --------------------------------- Jacobian & IK ------------------------------------
@@ -828,7 +1286,7 @@ class RigidEntity(Entity):
         link : RigidLink
             The target link.
         local_point : torch.Tensor or None, shape (3,)
-            Coordinates of the point in the link’s *local* frame.
+            Coordinates of the point in the link's *local* frame.
             If None, the link origin is used (back-compat).
 
         Returns
@@ -836,122 +1294,19 @@ class RigidEntity(Entity):
         jacobian : torch.Tensor
             The Jacobian matrix of shape (n_envs, 6, entity.n_dofs) or (6, entity.n_dofs) if n_envs == 0.
         """
-        if not self._requires_jac_and_IK:
-            gs.raise_exception(
-                "Inverse kinematics and jacobian are disabled for this entity. Set `morph.requires_jac_and_IK` to True if you need them."
-            )
-
         if self.n_dofs == 0:
             gs.raise_exception("Entity has zero dofs.")
 
-        if local_point is None:
-            self._kernel_get_jacobian_zero(link.idx)
-        else:
-            p_local = torch.as_tensor(local_point, dtype=gs.tc_float, device=gs.device)
-            if p_local.shape != (3,):
+        if local_point is not None:
+            local_point = torch.as_tensor(local_point, dtype=gs.tc_float, device=gs.device)
+            if local_point.shape != (3,):
                 gs.raise_exception("Must be a vector of length 3")
-            self._kernel_get_jacobian(link.idx, p_local)
 
-        jacobian = self._jacobian.to_torch(gs.device).permute(2, 0, 1)
+        jacobian = self._solver.get_links_jacobian(link.idx, self._dof_start, self.n_dofs, local_point)
         if self._solver.n_envs == 0:
-            jacobian = jacobian.squeeze(0)
+            jacobian = jacobian[0]
 
         return jacobian
-
-    @ti.func
-    def _impl_get_jacobian(self, tgt_link_idx, i_b, p_vec):
-        self._func_get_jacobian(
-            tgt_link_idx,
-            i_b,
-            p_vec,
-            ti.Vector.one(gs.ti_int, 3),
-            ti.Vector.one(gs.ti_int, 3),
-        )
-
-    @ti.kernel
-    def _kernel_get_jacobian(self, tgt_link_idx: ti.i32, p_local: ti.types.ndarray()):
-        p_vec = ti.Vector([p_local[0], p_local[1], p_local[2]], dt=gs.ti_float)
-        for i_b in range(self._solver._B):
-            self._impl_get_jacobian(tgt_link_idx, i_b, p_vec)
-
-    @ti.kernel
-    def _kernel_get_jacobian_zero(self, tgt_link_idx: ti.i32):
-        for i_b in range(self._solver._B):
-            self._impl_get_jacobian(tgt_link_idx, i_b, ti.Vector.zero(gs.ti_float, 3))
-
-    @ti.func
-    def _func_get_jacobian(self, tgt_link_idx, i_b, p_local, pos_mask, rot_mask):
-        for i_row, i_d in ti.ndrange(6, self.n_dofs):
-            self._jacobian[i_row, i_d, i_b] = 0.0
-
-        tgt_link_pos = self._solver.links_state.pos[tgt_link_idx, i_b] + gu.ti_transform_by_quat(
-            p_local, self._solver.links_state.quat[tgt_link_idx, i_b]
-        )
-        i_l = tgt_link_idx
-        while i_l > -1:
-            I_l = [i_l, i_b] if ti.static(self.solver._options.batch_links_info) else i_l
-
-            dof_offset = 0
-            for i_j in range(self._solver.links_info.joint_start[I_l], self._solver.links_info.joint_end[I_l]):
-                I_j = [i_j, i_b] if ti.static(self.solver._options.batch_joints_info) else i_j
-
-                if self._solver.joints_info.type[I_j] == gs.JOINT_TYPE.FIXED:
-                    pass
-
-                elif self._solver.joints_info.type[I_j] == gs.JOINT_TYPE.REVOLUTE:
-                    i_d = self._solver.joints_info.dof_start[I_j]
-                    I_d = [i_d, i_b] if ti.static(self.solver._options.batch_dofs_info) else i_d
-                    i_d_jac = i_d + dof_offset - self._dof_start
-                    rotation = gu.ti_transform_by_quat(
-                        self._solver.dofs_info.motion_ang[I_d], self._solver.links_state.quat[i_l, i_b]
-                    )
-                    translation = rotation.cross(tgt_link_pos - self._solver.links_state.pos[i_l, i_b])
-
-                    self._jacobian[0, i_d_jac, i_b] = translation[0] * pos_mask[0]
-                    self._jacobian[1, i_d_jac, i_b] = translation[1] * pos_mask[1]
-                    self._jacobian[2, i_d_jac, i_b] = translation[2] * pos_mask[2]
-                    self._jacobian[3, i_d_jac, i_b] = rotation[0] * rot_mask[0]
-                    self._jacobian[4, i_d_jac, i_b] = rotation[1] * rot_mask[1]
-                    self._jacobian[5, i_d_jac, i_b] = rotation[2] * rot_mask[2]
-
-                elif self._solver.joints_info.type[I_j] == gs.JOINT_TYPE.PRISMATIC:
-                    i_d = self._solver.joints_info.dof_start[I_j]
-                    I_d = [i_d, i_b] if ti.static(self.solver._options.batch_dofs_info) else i_d
-                    i_d_jac = i_d + dof_offset - self._dof_start
-                    translation = gu.ti_transform_by_quat(
-                        self._solver.dofs_info.motion_vel[I_d], self._solver.links_state.quat[i_l, i_b]
-                    )
-
-                    self._jacobian[0, i_d_jac, i_b] = translation[0] * pos_mask[0]
-                    self._jacobian[1, i_d_jac, i_b] = translation[1] * pos_mask[1]
-                    self._jacobian[2, i_d_jac, i_b] = translation[2] * pos_mask[2]
-
-                elif self._solver.joints_info.type[I_j] == gs.JOINT_TYPE.FREE:
-                    # translation
-                    for i_d_ in ti.static(range(3)):
-                        i_d = self._solver.joints_info.dof_start[I_j] + i_d_
-                        i_d_jac = i_d + dof_offset - self._dof_start
-
-                        self._jacobian[i_d_, i_d_jac, i_b] = 1.0 * pos_mask[i_d_]
-
-                    # rotation
-                    for i_d_ in ti.static(range(3)):
-                        i_d = self._solver.joints_info.dof_start[I_j] + i_d_ + 3
-                        i_d_jac = i_d + dof_offset - self._dof_start
-                        I_d = [i_d, i_b] if ti.static(self.solver._options.batch_dofs_info) else i_d
-                        rotation = self._solver.dofs_info.motion_ang[I_d]
-                        translation = rotation.cross(tgt_link_pos - self._solver.links_state.pos[i_l, i_b])
-
-                        self._jacobian[0, i_d_jac, i_b] = translation[0] * pos_mask[0]
-                        self._jacobian[1, i_d_jac, i_b] = translation[1] * pos_mask[1]
-                        self._jacobian[2, i_d_jac, i_b] = translation[2] * pos_mask[2]
-                        self._jacobian[3, i_d_jac, i_b] = rotation[0] * rot_mask[0]
-                        self._jacobian[4, i_d_jac, i_b] = rotation[1] * rot_mask[1]
-                        self._jacobian[5, i_d_jac, i_b] = rotation[2] * rot_mask[2]
-
-                dof_offset = dof_offset + self._solver.joints_info.n_dofs[I_j]
-
-            i_l = self._solver.links_info.parent_idx[I_l]
 
     @gs.assert_built
     def inverse_kinematics(
@@ -959,6 +1314,7 @@ class RigidEntity(Entity):
         link,
         pos=None,
         quat=None,
+        local_point=None,
         init_qpos=None,
         respect_joint_limit=True,
         max_samples=50,
@@ -969,6 +1325,7 @@ class RigidEntity(Entity):
         pos_mask=[True, True, True],
         rot_mask=[True, True, True],
         max_step_size=0.5,
+        seed=None,
         dofs_idx_local=None,
         return_error=False,
         envs_idx=None,
@@ -976,14 +1333,23 @@ class RigidEntity(Entity):
         """
         Compute inverse kinematics for a single target link.
 
+        The target `pos`/`quat` are interpreted in the world frame (the morph pose offset is not applied), matching the
+        world-frame link poses reported by `get_links_pos` and `get_links_quat` with `relative=False`.
+
         Parameters
         ----------
         link : RigidLink
             The link to be used as the end-effector.
-        pos : None | array_like, shape (3,), optional
-            The target position. If None, position error will not be considered. Defaults to None.
-        quat : None | array_like, shape (4,), optional
-            The target orientation. If None, orientation error will not be considered. Defaults to None.
+        pos : None | array_like, shape (3,) or (n_selected_envs, 3), optional
+            The target position, either shared by every selected environment or given per environment. If None,
+            position error will not be considered. Defaults to None.
+        quat : None | array_like, shape (4,) or (n_selected_envs, 4), optional
+            The target orientation, either shared by every selected environment or given per environment. If None,
+            orientation error will not be considered. Defaults to None.
+        local_point : None | array_like, shape (3,), optional
+            A point in the link's local frame to be positioned at `pos`. If None, the link origin is used. This is
+            useful for positioning a tool center point (TCP) or fingertip that is offset from the link origin. Defaults
+            to None (equivalent to [0, 0, 0]).
         init_qpos : None | array_like, shape (n_dofs,), optional
             Initial qpos used for solving IK. If None, the current qpos will be used. Defaults to None.
         respect_joint_limit : bool, optional
@@ -993,19 +1359,28 @@ class RigidEntity(Entity):
         max_solver_iters : int, optional
             Maximum number of solver iterations per sample. Defaults to 20.
         damping : float, optional
-            Damping for damped least squares. Defaults to 0.01.
+            Damping for damped least squares. A larger value takes shorter, more stable steps near singular
+            configurations, but more iterations to converge. In single precision, values <1e-3 can stall convergence.
+            Defaults to 0.01.
         pos_tol : float, optional
             Position tolerance for normalized position error (in meter). Defaults to 1e-4.
         rot_tol : float, optional
             Rotation tolerance for normalized rotation vector error (in radian). Defaults to 1e-4.
         pos_mask : list, shape (3,), optional
-            Mask for position error. Defaults to [True, True, True]. E.g.: If you only care about position along x and y, you can set it to [True, True, False].
+            Mask for position error. Defaults to [True, True, True]. E.g.: If you only care about position along x and
+            y, you can set it to [True, True, False].
         rot_mask : list, shape (3,), optional
-            Mask for rotation axis alignment. Defaults to [True, True, True]. E.g.: If you only want the link's Z-axis to be aligned with the Z-axis in the given quat, you can set it to [False, False, True].
+            Mask for rotation axis alignment. Defaults to [True, True, True]. E.g.: If you only want the link's Z-axis
+            to be aligned with the Z-axis in the given quat, you can set it to [False, False, True].
         max_step_size : float, optional
             Maximum step size in q space for each IK solver step. Defaults to 0.5.
+        seed : None | int, optional
+            Seed of the joint-limit resampling that escapes unreachable local branches. Repeated calls with the same
+            seed and inputs return the same solution; vary it to explore different branches. Defaults to None (a fixed
+            internal seed).
         dofs_idx_local : None | array_like, optional
-            The indices of the dofs to set. If None, all dofs will be set. Note that here this uses the local `q_idx`, not the scene-level one. Defaults to None. This is used to specify which dofs the IK is applied to.
+            The indices of the dofs to set. If None, all dofs will be set. Note that here this uses the local `q_idx`,
+            not the scene-level one. Defaults to None. This is used to specify which dofs the IK is applied to.
         return_error : bool, optional
             Whether to return the final errorqpos. Defaults to False.
         envs_idx: None | array_like, optional
@@ -1016,22 +1391,14 @@ class RigidEntity(Entity):
         qpos : array_like, shape (n_dofs,) or (n_envs, n_dofs) or (len(envs_idx), n_dofs)
             Solver qpos (joint positions).
         (optional) error_pose : array_like, shape (6,) or (n_envs, 6) or (len(envs_idx), 6)
-            Pose error for each target. The 6-vector is [err_pos_x, err_pos_y, err_pos_z, err_rot_x, err_rot_y, err_rot_z]. Only returned if `return_error` is True.
+            Pose error for each target. The 6-vector is [err_pos_x, err_pos_y, err_pos_z, err_rot_x, err_rot_y,
+            err_rot_z]. Only returned if `return_error` is True.
         """
-        if self._solver.n_envs > 0:
-            envs_idx = self._scene._sanitize_envs_idx(envs_idx)
-
-            if pos is not None:
-                if pos.shape[0] != len(envs_idx):
-                    gs.raise_exception("First dimension of `pos` must be equal to `scene.n_envs`.")
-            if quat is not None:
-                if quat.shape[0] != len(envs_idx):
-                    gs.raise_exception("First dimension of `quat` must be equal to `scene.n_envs`.")
-
         ret = self.inverse_kinematics_multilink(
             links=[link],
             poss=[pos] if pos is not None else [],
             quats=[quat] if quat is not None else [],
+            local_points=[local_point] if local_point is not None else [],
             init_qpos=init_qpos,
             respect_joint_limit=respect_joint_limit,
             max_samples=max_samples,
@@ -1042,6 +1409,7 @@ class RigidEntity(Entity):
             pos_mask=pos_mask,
             rot_mask=rot_mask,
             max_step_size=max_step_size,
+            seed=seed,
             dofs_idx_local=dofs_idx_local,
             return_error=return_error,
             envs_idx=envs_idx,
@@ -1050,9 +1418,7 @@ class RigidEntity(Entity):
         if return_error:
             qpos, error_pose = ret
             return qpos, error_pose[..., 0, :]
-
-        else:
-            return ret
+        return ret
 
     @gs.assert_built
     def inverse_kinematics_multilink(
@@ -1060,6 +1426,7 @@ class RigidEntity(Entity):
         links,
         poss=None,
         quats=None,
+        local_points=None,
         init_qpos=None,
         respect_joint_limit=True,
         max_samples=50,
@@ -1070,12 +1437,13 @@ class RigidEntity(Entity):
         pos_mask=[True, True, True],
         rot_mask=[True, True, True],
         max_step_size=0.5,
+        seed=None,
         dofs_idx_local=None,
         return_error=False,
         envs_idx=None,
     ):
         """
-        Compute inverse kinematics for  multiple target links.
+        Compute inverse kinematics for multiple target links.
 
         Parameters
         ----------
@@ -1085,6 +1453,11 @@ class RigidEntity(Entity):
             List of target positions. If empty, position error will not be considered. Defaults to None.
         quats : list, optional
             List of target orientations. If empty, orientation error will not be considered. Defaults to None.
+        local_points : list, optional
+            List of local points (one per link) in each link's local frame to be positioned at the corresponding target
+            position. If empty or None, link origins are used. Each element should be array_like of shape (3,) or None.
+            This is useful for positioning tool center points (TCP) or fingertips that are offset from the link origin.
+            Defaults to None.
         init_qpos : array_like, shape (n_dofs,), optional
             Initial qpos used for solving IK. If None, the current qpos will be used. Defaults to None.
         respect_joint_limit : bool, optional
@@ -1094,19 +1467,28 @@ class RigidEntity(Entity):
         max_solver_iters : int, optional
             Maximum number of solver iterations per sample. Defaults to 20.
         damping : float, optional
-            Damping for damped least squares. Defaults to 0.01.
+            Damping for damped least squares. A larger value takes shorter, more stable steps near singular
+            configurations, but more iterations to converge. In single precision, values <1e-3 can stall convergence.
+            Defaults to 0.01.
         pos_tol : float, optional
             Position tolerance for normalized position error (in meter). Defaults to 1e-4.
         rot_tol : float, optional
             Rotation tolerance for normalized rotation vector error (in radian). Defaults to 1e-4.
         pos_mask : list, shape (3,), optional
-            Mask for position error. Defaults to [True, True, True]. E.g.: If you only care about position along x and y, you can set it to [True, True, False].
+            Mask for position error. Defaults to [True, True, True]. E.g.: If you only care about position along x and
+            y, you can set it to [True, True, False].
         rot_mask : list, shape (3,), optional
-            Mask for rotation axis alignment. Defaults to [True, True, True]. E.g.: If you only want the link's Z-axis to be aligned with the Z-axis in the given quat, you can set it to [False, False, True].
+            Mask for rotation axis alignment. Defaults to [True, True, True]. E.g.: If you only want the link's Z-axis
+            to be aligned with the Z-axis in the given quat, you can set it to [False, False, True].
         max_step_size : float, optional
             Maximum step size in q space for each IK solver step. Defaults to 0.5.
+        seed : None | int, optional
+            Seed of the joint-limit resampling that escapes unreachable local branches. Repeated calls with the same
+            seed and inputs return the same solution; vary it to explore different branches. Defaults to None (a fixed
+            internal seed).
         dofs_idx_local : None | array_like, optional
-            The indices of the dofs to set. If None, all dofs will be set. Note that here this uses the local `q_idx`, not the scene-level one. Defaults to None. This is used to specify which dofs the IK is applied to.
+            The indices of the dofs to set. If None, all dofs will be set. Note that here this uses the local `q_idx`,
+            not the scene-level one. Defaults to None. This is used to specify which dofs the IK is applied to.
         return_error : bool, optional
             Whether to return the final errorqpos. Defaults to False.
         envs_idx : None | array_like, optional
@@ -1117,14 +1499,10 @@ class RigidEntity(Entity):
         qpos : array_like, shape (n_dofs,) or (n_envs, n_dofs) or (len(envs_idx), n_dofs)
             Solver qpos (joint positions).
         (optional) error_pose : array_like, shape (6,) or (n_envs, 6) or (len(envs_idx), 6)
-            Pose error for each target. The 6-vector is [err_pos_x, err_pos_y, err_pos_z, err_rot_x, err_rot_y, err_rot_z]. Only returned if `return_error` is True.
+            Pose error for each target. The 6-vector is [err_pos_x, err_pos_y, err_pos_z, err_rot_x, err_rot_y,
+            err_rot_z]. Only returned if `return_error` is True.
         """
-        envs_idx = self._scene._sanitize_envs_idx(envs_idx)
-
-        if not self._requires_jac_and_IK:
-            gs.raise_exception(
-                "Inverse kinematics and jacobian are disabled for this entity. Set `morph.requires_jac_and_IK` to True if you need them."
-            )
+        envs_idx = self._solver.sim.sanitize_envs_idx(envs_idx)
 
         if self.n_dofs == 0:
             gs.raise_exception("Entity has zero dofs.")
@@ -1147,224 +1525,372 @@ class RigidEntity(Entity):
         elif len(quats) != n_links:
             gs.raise_exception("Accepting only `quats` with length equal to `links` or empty list.")
 
-        link_pos_mask = []
-        link_rot_mask = []
-        for i in range(n_links):
-            if poss[i] is None and quats[i] is None:
+        # Process local_points - default to origin [0, 0, 0] for each link
+        local_points = list(local_points) if local_points is not None else []
+        if not local_points:
+            local_points = [None for _ in range(n_links)]
+        elif len(local_points) != n_links:
+            gs.raise_exception("Accepting only `local_points` with length equal to `links` or empty list.")
+        for i, lp in enumerate(local_points):
+            if lp is None:
+                lp = [0.0, 0.0, 0.0]
+            local_points[i] = torch.as_tensor(lp, dtype=gs.tc_float, device=gs.device)
+        local_points = torch.stack(local_points, dim=0)  # (n_links, 3)
+
+        link_pos_mask, link_rot_mask = [], []
+        for i, (pos, quat) in enumerate(zip(poss, quats)):
+            if pos is None and quat is None:
                 gs.raise_exception("At least one of `poss` or `quats` must be provided.")
-            if poss[i] is not None:
-                poss[i] = self._solver._process_dim(
-                    torch.as_tensor(poss[i], dtype=gs.tc_float, device=gs.device).contiguous(), envs_idx=envs_idx
-                )
-                link_pos_mask.append(True)
-            else:
-                poss[i] = torch.tile(
-                    torch.as_tensor(gu.zero_pos(), dtype=gs.tc_float, device=gs.device), (len(envs_idx), 1)
-                )
-                link_pos_mask.append(False)
-            if quats[i] is not None:
-                quats[i] = self._solver._process_dim(
-                    torch.as_tensor(quats[i], dtype=gs.tc_float, device=gs.device).contiguous(), envs_idx=envs_idx
-                )
-                link_rot_mask.append(True)
-            else:
-                quats[i] = torch.tile(
-                    torch.as_tensor(gu.identity_quat(), dtype=gs.tc_float, device=gs.device), (len(envs_idx), 1)
-                )
-                link_rot_mask.append(False)
-
-        if init_qpos is not None:
-            init_qpos = torch.as_tensor(init_qpos, dtype=gs.tc_float).contiguous()
-            if init_qpos.shape[-1] != self.n_qs:
-                gs.raise_exception(
-                    f"Size of last dimension `init_qpos` does not match entity's `n_qs`: {init_qpos.shape[-1]} vs {self.n_qs}."
-                )
-            init_qpos = self._solver._process_dim(init_qpos, envs_idx=envs_idx)
-            custom_init_qpos = True
-        else:
-            init_qpos = torch.empty((0, 0), dtype=gs.tc_float)  # B * n_qs, dummy
-            custom_init_qpos = False
-
-        # pos and rot mask
-        pos_mask = torch.as_tensor(pos_mask, dtype=bool, device=gs.device).contiguous()
-        if len(pos_mask) != 3:
-            gs.raise_exception("`pos_mask` must have length 3.")
-        rot_mask = torch.as_tensor(rot_mask, dtype=bool, device=gs.device).contiguous()
-        if len(rot_mask) != 3:
-            gs.raise_exception("`rot_mask` must have length 3.")
-        if sum(rot_mask) == 1:
-            rot_mask = ~rot_mask
-        elif sum(rot_mask) == 2:
-            gs.raise_exception("You can only align 0, 1 axis or all 3 axes.")
-        else:
-            pass  # nothing needs to change for 0 or 3 axes
-        link_pos_mask = torch.as_tensor(link_pos_mask, dtype=gs.tc_int, device=gs.device).contiguous()
-        link_rot_mask = torch.as_tensor(link_rot_mask, dtype=gs.tc_int, device=gs.device).contiguous()
-
-        links_idx = torch.tensor([link.idx for link in links], dtype=gs.tc_int, device=gs.device)
+            link_pos_mask.append(pos is not None)
+            # The mask zeroes the residual by multiplication, which an uninitialized NaN would survive
+            if pos is None:
+                pos = (0.0, 0.0, 0.0)
+            poss[i] = broadcast_tensor(pos, gs.tc_float, (len(envs_idx), 3), ("envs_idx", "")).contiguous()
+            link_rot_mask.append(quat is not None)
+            if quat is None:
+                quat = gu.identity_quat()
+            quats[i] = broadcast_tensor(quat, gs.tc_float, (len(envs_idx), 4), ("envs_idx", "")).contiguous()
+        link_pos_mask = torch.tensor(link_pos_mask, dtype=gs.tc_int, device=gs.device)
+        link_rot_mask = torch.tensor(link_rot_mask, dtype=gs.tc_int, device=gs.device)
         poss = torch.stack(poss, dim=0)
         quats = torch.stack(quats, dim=0)
 
-        dofs_idx = self._get_idx(dofs_idx_local, self.n_dofs, unsafe=False)
+        has_custom_init_qpos = init_qpos is not None
+        init_qpos = broadcast_tensor(
+            init_qpos, gs.tc_float, (len(envs_idx), self.n_qs), ("envs_idx", "qs_idx")
+        ).contiguous()
+
+        # pos and rot mask
+        pos_mask = broadcast_tensor(pos_mask, gs.tc_bool, (3,)).contiguous()
+        rot_mask = broadcast_tensor(rot_mask, gs.tc_bool, (3,)).contiguous()
+        err_rot_mask = rot_mask
+        if (num_axis := rot_mask.sum()) == 1:
+            err_rot_mask = ~rot_mask if gs.tc_bool == torch.bool else 1 - rot_mask
+        elif num_axis == 2:
+            gs.raise_exception("You can only align 0, 1 axis or all 3 axes.")
+
+        dofs_idx = self._get_global_idx(dofs_idx_local, self.n_dofs)
         n_dofs = len(dofs_idx)
         if n_dofs == 0:
             gs.raise_exception("Target dofs not provided.")
-        links_idx_by_dofs = []
-        for link in self.links:
-            for joint in link.joints:
-                if any(i in dofs_idx for i in joint.dofs_idx_local):
-                    links_idx_by_dofs.append(link.idx_local)  # converted to global later
-                    break
 
-        links_idx_by_dofs = self._get_idx(links_idx_by_dofs, self.n_links, self._link_start, unsafe=False)
-        n_links_by_dofs = len(links_idx_by_dofs)
+        links_idx = torch.tensor([link.idx for link in links], dtype=gs.tc_int, device=gs.device)
 
-        self._solver.rigid_entity_inverse_kinematics(
+        qpos, err_pose = self._solver.inverse_kinematics(
+            self._idx_in_solver,
+            self._q_start,
+            self._link_start,
+            self._joint_start,
             links_idx,
+            dofs_idx,
+            envs_idx,
             poss,
             quats,
-            n_links,
-            dofs_idx,
-            n_dofs,
-            links_idx_by_dofs,
-            n_links_by_dofs,
-            custom_init_qpos,
+            local_points,
             init_qpos,
+            pos_mask,
+            err_rot_mask,
+            link_pos_mask,
+            link_rot_mask,
+            self.n_qs,
+            self.n_dofs,
+            has_custom_init_qpos,
             max_samples,
             max_solver_iters,
             damping,
             pos_tol,
             rot_tol,
-            pos_mask,
-            rot_mask,
-            link_pos_mask,
-            link_rot_mask,
             max_step_size,
+            seed if seed is not None else 0,
             respect_joint_limit,
-            envs_idx,
-            self,
         )
 
-        qpos = self._IK_qpos_best.to_torch(gs.device).transpose(1, 0)
-        qpos = qpos[0 if self._solver.n_envs == 0 else envs_idx]
-
+        qpos = qpos[0] if self._solver.n_envs == 0 else qpos[envs_idx]
         if return_error:
-            error_pose = (
-                self._IK_err_pose_best.to_torch(gs.device).reshape((self._IK_n_tgts, 6, -1))[:n_links].permute(2, 0, 1)
-            )
-            error_pose = error_pose[0 if self._solver.n_envs == 0 else envs_idx]
+            error_pose = err_pose[0] if self._solver.n_envs == 0 else err_pose[envs_idx]
             return qpos, error_pose
         return qpos
 
-    @gs.assert_built
-    def forward_kinematics(self, qpos, qs_idx_local=None, links_idx_local=None, envs_idx=None):
-        """
-        Compute forward kinematics for a single target link.
 
-        Parameters
-        ----------
-        qpos : array_like, shape (n_qs,) or (n_envs, n_qs) or (len(envs_idx), n_qs)
-            The joint positions.
-        qs_idx_local : None | array_like, optional
-            The indices of the qpos to set. If None, all qpos will be set. Defaults to None.
-        links_idx_local : None | array_like, optional
-            The indices of the links to get. If None, all links will be returned. Defaults to None.
-        envs_idx : None | array_like, optional
-            The indices of the environments to set. If None, all environments will be set. Defaults to None.
+class RigidEntity(KinematicEntity):
+    """
+    Physics-enabled rigid entity (collision, constraints, dynamics).
 
-        Returns
-        -------
-        links_pos : array_like, shape (n_links, 3) or (n_envs, n_links, 3) or (len(envs_idx), n_links, 3)
-            The positions of the links (link frame origins).
-        links_quat : array_like, shape (n_links, 4) or (n_envs, n_links, 4) or (len(envs_idx), n_links, 4)
-            The orientations of the links.
-        """
+    Inherits morphology, FK, IK, and DOF position get/set from KinematicEntity.
+    Adds physics simulation methods: forces, velocities, contacts, etc.
+    """
 
-        if self._solver.n_envs == 0:
-            qpos = qpos.unsqueeze(0)
-            envs_idx = torch.zeros(1, dtype=gs.tc_int)
-        else:
-            envs_idx = self._scene._sanitize_envs_idx(envs_idx)
+    if TYPE_CHECKING:
+        material: gs.materials.Rigid
+        _solver: "RigidSolver"
 
-        links_idx = self._get_idx(links_idx_local, self.n_links, self._link_start, unsafe=False)
-        links_pos = torch.empty((len(envs_idx), len(links_idx), 3), dtype=gs.tc_float, device=gs.device)
-        links_quat = torch.empty((len(envs_idx), len(links_idx), 4), dtype=gs.tc_float, device=gs.device)
+    _description_cls = RigidEntityDescription
 
-        self._kernel_forward_kinematics(
-            links_pos,
-            links_quat,
-            qpos,
-            self._get_idx(qs_idx_local, self.n_qs, self._q_start, unsafe=False),
-            links_idx,
-            envs_idx,
-        )
+    def __init__(self, scene: "Scene", solver: "RigidSolver", idx: int, desc: RigidEntityDescription):
+        self._geom_start = solver.n_geoms
+        self._vert_start = solver.n_verts
+        self._face_start = solver.n_faces
+        self._edge_start = solver.n_edges
+        self._free_verts_state_start = solver.n_free_verts
+        self._fixed_verts_state_start = solver.n_fixed_verts
+        self._equality_start = solver.n_equalities
+        self._free_verts_idx_local = torch.tensor([], dtype=gs.tc_int, device=gs.device)
+        self._fixed_verts_idx_local = torch.tensor([], dtype=gs.tc_int, device=gs.device)
+        self._visualize_contact: bool = desc.spec.visualize_contact
 
-        if self._solver.n_envs == 0:
-            links_pos = links_pos.squeeze(0)
-            links_quat = links_quat.squeeze(0)
-        return links_pos, links_quat
+        self._batch_fixed_verts: bool = desc.spec.morphs[0].batch_fixed_verts
 
-    @ti.kernel
-    def _kernel_forward_kinematics(
+        super().__init__(scene, solver, idx, desc)
+
+    def _add_heterogeneous_variant(self, link, v_link):
+        # Add collision geometries
+        coup_links = self.material.coup_links
+        for g_desc in v_link.geoms:
+            needs_coup = self.material.needs_coup and (coup_links is None or link.name in coup_links)
+            link._add_geom(g_desc, needs_coup=needs_coup)
+
+        # Add visual geoms and record vgeom range via parent
+        super()._add_heterogeneous_variant(link, v_link)
+
+        # Record geom range on the link (vgeom range already recorded by parent)
+        link._record_variant_geom_range(len(v_link.geoms))
+
+    def _reassign_heterogeneous_indices(self):
+        """Reassign collision and visual geom indices for multi-link heterogeneous entities."""
+        # Reassign collision geom indices sequentially
+        running_idx = self._geom_start
+        running_vert = self._vert_start
+        running_face = self._face_start
+        running_edge = self._edge_start
+        running_free_vs = self._free_verts_state_start
+        running_fixed_vs = self._fixed_verts_state_start
+
+        for link in self._links:
+            for geom in link.geoms:
+                geom._idx = running_idx
+                geom._vert_start = running_vert
+                geom._face_start = running_face
+                geom._edge_start = running_edge
+                if link.is_fixed and not self._batch_fixed_verts:
+                    geom._verts_state_start = running_fixed_vs
+                    running_fixed_vs += geom.n_verts
+                else:
+                    geom._verts_state_start = running_free_vs
+                    running_free_vs += geom.n_verts
+                running_idx += 1
+                running_vert += geom.n_verts
+                running_face += geom.n_faces
+                running_edge += geom.n_edges
+
+        # Reassign visual geom indices and recompute variant ranges via parent
+        super()._reassign_heterogeneous_indices()
+
+        # Recompute collision geom variant ranges from counts and reassigned indices
+        for link in self._links:
+            if link._variant_geom_ranges is None:
+                continue
+            geom_counts = [end - start for start, end in link._variant_geom_ranges]
+            geom_cursor = link.geoms[0].idx if link.geoms else 0
+            link._variant_geom_ranges = []
+            for count in geom_counts:
+                link._variant_geom_ranges.append((geom_cursor, geom_cursor + count))
+                geom_cursor += count
+
+    def _load_model(self) -> None:
+        self._equalities = gs.List()
+        # The contype/conaffinity bitmasks of an MJCF or USD asset are authored for its own geoms alone: applied across
+        # entities, they would spuriously disable collision against geoms whose masks the asset never accounted for
+        # (e.g. the ground plane).
+        self._is_local_collision_mask = isinstance(self._morph, (gs.morphs.MJCF, gs.morphs.USD))
+
+        # Imported here since the couplers import the rigid entity package
+        from genesis.engine.couplers import IPCCoupler
+
+        # Make sure that the entity is not object
+        if (
+            isinstance(self._solver.sim.coupler, IPCCoupler)
+            and self.material.coup_type == "ipc_only"
+            and any(l_desc.is_robot for l_desc in self._desc.links)
+        ):
+            gs.raise_exception("`RigidMaterial.coup_type='ipc_only'` only supported by rigid non-articulated objects.")
+
+        super()._load_model()
+
+        # Gathered once every variant is added, since the collision geoms of the variants of a link follow its own
+        self._geoms = gs.List([geom for link in self._links for geom in link.geoms])
+
+        # Add equality constraints sequentially
+        for e_desc in self._desc.equalities:
+            self._add_equality(e_desc)
+
+    @gs.assert_unbuilt
+    def attach(
         self,
-        links_pos: ti.types.ndarray(),
-        links_quat: ti.types.ndarray(),
-        qpos: ti.types.ndarray(),
-        qs_idx: ti.types.ndarray(),
-        links_idx: ti.types.ndarray(),
-        envs_idx: ti.types.ndarray(),
-    ):
-        ti.loop_config(serialize=self._solver._para_level < gs.PARA_LEVEL.ALL)
-        for i_q_, i_b_ in ti.ndrange(qs_idx.shape[0], envs_idx.shape[0]):
-            # save original qpos
-            # NOTE: reusing the IK_qpos_orig as cache (should not be a problem)
-            self._IK_qpos_orig[qs_idx[i_q_], envs_idx[i_b_]] = self._solver.qpos[qs_idx[i_q_], envs_idx[i_b_]]
-            # set new qpos
-            self._solver.qpos[qs_idx[i_q_], envs_idx[i_b_]] = qpos[i_b_, i_q_]
-            # run FK
-            gs.engine.solvers.rigid.rigid_solver_decomp.func_forward_kinematics_entity(
-                self._idx_in_solver,
-                envs_idx[i_b_],
-                self._solver.links_state,
-                self._solver.links_info,
-                self._solver.joints_state,
-                self._solver.joints_info,
-                self._solver.dofs_state,
-                self._solver.dofs_info,
-                self._solver.entities_info,
-                self._solver._rigid_global_info,
-                self._solver._static_rigid_sim_config,
+        parent_entity: "KinematicEntity",
+        parent_link_name: str | None = None,
+        pos: Vec3FType | None = None,
+        quat: UnitVec4FType | None = None,
+    ) -> None:
+        """Attach this entity as ``KinematicEntity.attach`` does, then resolve the inertia of its links that start
+        moving, from the density of their entity.
+
+        The slots of its collision vertices follow the fixed flags the attach leaves. The parameters are those of
+        ``KinematicEntity.attach``.
+        """
+        # The links the attach re-roots, scene-wide since entities attached beneath this one share its root, among
+        # which those fixed so far.
+        base_link = self.links[0]
+        links_fixed = [link for link in self._solver.links if link.root_idx == base_link.idx and link.is_fixed]
+        super().attach(parent_entity, parent_link_name, pos, quat)
+
+        # Inertial resolution skips the geometry estimate for a world-carried link (see '_describe_link'), so a link
+        # that starts moving recomputes it from its geoms at the density its entity simulates. Values the asset states
+        # still win over the estimate.
+        for link in links_fixed:
+            if link.is_fixed:
+                continue
+            desc = link.desc
+            # An entity attached beneath this one shares its root, so the density comes from the link's own entity
+            # rather than from this one.
+            rho = link.entity.material.rho
+            if rho is None:
+                if self._solver._enable_mujoco_compatibility:
+                    rho = RHO_MUJOCO
+                else:
+                    rho = RHO_ROBOT if desc.is_robot else RHO_OBJECT
+            # A geom description holds the fields a parse states it with, so one composition serves either.
+            hint = compose_inertial_from_g_infos([vars(g_desc) for g_desc in (desc.geoms or desc.vgeoms)], rho)
+            # A fixed link holds what the asset states and None elsewhere (see 'RigidLinkDescription'), so this
+            # resolves it exactly as '_describe_link' resolves a moving link.
+            desc.mass, desc.inertial_pos, desc.inertial_quat, desc.inertia = finalize_inertial(
+                desc.mass, desc.inertial_pos, desc.inertial_quat, desc.inertia, *hint
             )
 
-        ti.loop_config(serialize=self._solver._para_level < gs.PARA_LEVEL.PARTIAL)
-        for i_l_, i_b_ in ti.ndrange(links_idx.shape[0], envs_idx.shape[0]):
-            for i in ti.static(range(3)):
-                links_pos[i_b_, i_l_, i] = self._solver.links_state.pos[links_idx[i_l_], envs_idx[i_b_]][i]
-            for i in ti.static(range(4)):
-                links_quat[i_b_, i_l_, i] = self._solver.links_state.quat[links_idx[i_l_], envs_idx[i_b_]][i]
+        # This entity's links and geoms move between the free and fixed pools, and the rigid entities created after it
+        # shift behind them, the totals of the solver following
+        n_free_verts = self._free_verts_state_start
+        n_fixed_verts = self._fixed_verts_state_start
+        for entity in self._solver.entities[self._idx_in_solver :]:
+            if isinstance(entity, RigidEntity):
+                entity._free_verts_state_start = n_free_verts
+                entity._fixed_verts_state_start = n_fixed_verts
+                for link in entity.links:
+                    is_fixed_pool = link.is_fixed and not entity._batch_fixed_verts
+                    link._verts_state_start = n_fixed_verts if is_fixed_pool else n_free_verts
+                    for geom in link.geoms:
+                        if is_fixed_pool:
+                            geom._verts_state_start = n_fixed_verts
+                            n_fixed_verts += geom.n_verts
+                        else:
+                            geom._verts_state_start = n_free_verts
+                            n_free_verts += geom.n_verts
+        self._solver._n_free_verts = n_free_verts
+        self._solver._n_fixed_verts = n_fixed_verts
 
-        ti.loop_config(serialize=self._solver._para_level < gs.PARA_LEVEL.ALL)
-        for i_q_, i_b_ in ti.ndrange(qs_idx.shape[0], envs_idx.shape[0]):
-            # restore original qpos
-            self._solver.qpos[qs_idx[i_q_], envs_idx[i_b_]] = self._IK_qpos_orig[qs_idx[i_q_], envs_idx[i_b_]]
-            # run FK
-            gs.engine.solvers.rigid.rigid_solver_decomp.func_forward_kinematics_entity(
-                self._idx_in_solver,
-                envs_idx[i_b_],
-                self._solver.links_state,
-                self._solver.links_info,
-                self._solver.joints_state,
-                self._solver.joints_info,
-                self._solver.dofs_state,
-                self._solver.dofs_info,
-                self._solver.entities_info,
-                self._solver._rigid_global_info,
-                self._solver._static_rigid_sim_config,
-            )
+    def _add_link(self, l_desc: RigidLinkDescription) -> tuple[RigidLink, gs.List[RigidJoint]]:
+        """Create one link from a description the resolution completed, with the joints and geoms it carries."""
+        parent_idx = l_desc.parent_idx
+        if parent_idx >= 0:
+            parent_idx += self._link_start
+        root_idx = l_desc.root_idx
+        if root_idx is not None and root_idx >= 0:
+            root_idx += self._link_start
+        link_idx = self.n_links + self._link_start
+        joint_start = self.n_joints + self._joint_start
+        geom_start = self._geom_start
+        free_verts_start, fixed_verts_start = self._free_verts_state_start, self._fixed_verts_state_start
+        for added_link in self.links:
+            geom_start += added_link.n_geoms
+            if added_link.is_fixed and not self._batch_fixed_verts:
+                fixed_verts_start += added_link.n_verts
+            else:
+                free_verts_start += added_link.n_verts
+
+        joints = self._create_joints(l_desc.joints, link_idx, joint_start)
+
+        # Add child link
+        link = RigidLink(
+            entity=self,
+            idx=link_idx,
+            parent_idx=parent_idx,
+            root_idx=root_idx,
+            joint_start=joint_start,
+            n_joints=len(l_desc.joints),
+            geom_start=geom_start,
+            vert_start=self.n_verts + self._vert_start,
+            face_start=self.n_faces + self._face_start,
+            edge_start=self.n_edges + self._edge_start,
+            free_verts_state_start=free_verts_start,
+            fixed_verts_state_start=fixed_verts_start,
+            vgeom_start=self.n_vgeoms + self._vgeom_start,
+            vvert_start=self.n_vverts + self._vvert_start,
+            vface_start=self.n_vfaces + self._vface_start,
+            visualize_contact=self.visualize_contact,
+            desc=l_desc,
+        )
+        self._links.append(link)
+
+        # Add visual geometries
+        for g_desc in l_desc.vgeoms:
+            link._add_vgeom(g_desc)
+        coup_links = self.material.coup_links
+        for g_desc in l_desc.geoms:
+            needs_coup = self.material.needs_coup and (coup_links is None or link.name in coup_links)
+            link._add_geom(g_desc, needs_coup=needs_coup)
+
+        return link, joints
+
+    @gs.assert_unbuilt
+    def _build(self) -> None:
+        super()._build()
+
+        for equality in self._equalities:
+            equality._build()
+
+        verts_start = 0
+        free_verts_idx_local, fixed_verts_idx_local = [], []
+        for link in self.links:
+            verts_idx = torch.arange(verts_start, verts_start + link.n_verts, dtype=gs.tc_int, device=gs.device)
+            if link.is_fixed and not self._batch_fixed_verts:
+                fixed_verts_idx_local.append(verts_idx)
+            else:
+                free_verts_idx_local.append(verts_idx)
+            verts_start += link.n_verts
+        if free_verts_idx_local:
+            self._free_verts_idx_local = torch.cat(free_verts_idx_local)
+        if fixed_verts_idx_local:
+            self._fixed_verts_idx_local = torch.cat(fixed_verts_idx_local)
+
+    def _destroy(self) -> None:
+        for equality in self._equalities:
+            equality._destroy()
+        super()._destroy()
+
+    def _add_equality(self, desc: RigidEqualityDescription):
+        match desc.type:
+            case gs.EQUALITY_TYPE.CONNECT | gs.EQUALITY_TYPE.WELD:
+                objs_id = [self.get_link(obj_name).idx for obj_name in desc.objs_name]
+            case gs.EQUALITY_TYPE.JOINT:
+                objs_id = [self.get_joint(obj_name).idx if obj_name is not None else -1 for obj_name in desc.objs_name]
+            case _:
+                gs.raise_exception(
+                    f"Equality type {desc.type} not supported. Only CONNECT, JOINT, and WELD are supported."
+                )
+
+        equality = RigidEquality(
+            entity=self,
+            idx=self.n_equalities + self._equality_start,
+            eq_obj1id=objs_id[0],
+            eq_obj2id=objs_id[1],
+            desc=desc,
+        )
+        self._equalities.append(equality)
+        return equality
 
     # ------------------------------------------------------------------------------------
     # --------------------------------- motion planing -----------------------------------
     # ------------------------------------------------------------------------------------
+
     @gs.assert_built
     def plan_path(
         self,
@@ -1432,7 +1958,7 @@ class RigidEntity(Entity):
             A tensor of boolean mask indicating the batch indices with failed plan.
         """
         if self._solver.n_envs > 0:
-            n_envs = len(self._scene._sanitize_envs_idx(envs_idx))
+            n_envs = len(self._solver.sim.sanitize_envs_idx(envs_idx))
         else:
             n_envs = 1
 
@@ -1492,140 +2018,61 @@ class RigidEntity(Entity):
         return path
 
     # ------------------------------------------------------------------------------------
-    # ---------------------------------- control & io ------------------------------------
+    # -------------------------------- vertices / AABB -----------------------------------
     # ------------------------------------------------------------------------------------
 
-    def get_joint(self, name=None, uid=None):
-        """
-        Get a RigidJoint object by name or uid.
-
-        Parameters
-        ----------
-        name : str, optional
-            The name of the joint. Defaults to None.
-        uid : str, optional
-            The uid of the joint. This can be a substring of the joint's uid. Defaults to None.
-
-        Returns
-        -------
-        joint : RigidJoint
-            The joint object.
-        """
-
-        if name is not None:
-            for joint in self.joints:
-                if joint.name == name:
-                    return joint
-            gs.raise_exception(f"Joint not found for name: {name}.")
-
-        elif uid is not None:
-            for joint in self.joints:
-                if uid in str(joint.uid):
-                    return joint
-            gs.raise_exception(f"Joint not found for uid: {uid}.")
-
-        else:
-            gs.raise_exception("Neither `name` nor `uid` is provided.")
-
-    def get_link(self, name=None, uid=None):
-        """
-        Get a RigidLink object by name or uid.
-
-        Parameters
-        ----------
-        name : str, optional
-            The name of the link. Defaults to None.
-        uid : str, optional
-            The uid of the link. This can be a substring of the link's uid. Defaults to None.
-
-        Returns
-        -------
-        link : RigidLink
-            The link object.
-        """
-
-        if name is not None:
-            for link in self._links:
-                if link.name == name:
-                    return link
-            gs.raise_exception(f"Link not found for name: {name}.")
-
-        elif uid is not None:
-            for link in self._links:
-                if uid in str(link.uid):
-                    return link
-            gs.raise_exception(f"Link not found for uid: {uid}.")
-
-        else:
-            gs.raise_exception("Neither `name` nor `uid` is provided.")
-
     @gs.assert_built
-    def get_pos(self, envs_idx=None, *, unsafe=False):
+    def get_AABB(self, envs_idx=None, *, allow_fast_approx: bool = False):
         """
-        Returns position of the entity's base link.
+        Get the axis-aligned bounding box (AABB) of the entity in world frame by aggregating all the collision
+        geometries associated with this entity.
 
         Parameters
         ----------
         envs_idx : None | array_like, optional
             The indices of the environments. If None, all environments will be considered. Defaults to None.
+        allow_fast_approx : bool
+            Whether to approximate each collision geometry by its pre-computed AABB in geometry-local frame, which is
+            faster but looser than the box of its vertices.
 
         Returns
         -------
-        pos : torch.Tensor, shape (3,) or (n_envs, 3)
-            The position of the entity's base link.
+        aabb : torch.Tensor, shape (2, 3) or (n_envs, 2, 3)
+            The AABB of the entity, where `[:, 0] = min_corner (x_min, y_min, z_min)` and
+            `[:, 1] = max_corner (x_max, y_max, z_max)`.
         """
-        return self._solver.get_links_pos(self._base_links_idx, envs_idx, unsafe=unsafe).squeeze(-2)
+        if self.n_geoms == 0:
+            gs.raise_exception("Entity has no collision geometries.")
 
-    @gs.assert_built
-    def get_quat(self, envs_idx=None, *, unsafe=False):
-        """
-        Returns quaternion of the entity's base link.
+        # Already computed internally by the solver. Let's access it directly for efficiency.
+        if allow_fast_approx:
+            return self._solver.get_AABB(entities_idx=[self._idx_in_solver], envs_idx=envs_idx)[..., 0, :]
 
-        Parameters
-        ----------
-        envs_idx : None | array_like, optional
-            The indices of the environments. If None, all environments will be considered. Defaults to None.
+        # For heterogeneous entities, compute AABB per-environment respecting active_envs_idx.
+        # FIXME: Remove this branch after implementing 'get_verts'.
+        if self._is_heterogeneous and self._solver.n_envs > 0:
+            envs_idx = self._solver.sim.sanitize_envs_idx(envs_idx)
+            n_envs = len(envs_idx)
+            aabb_min = torch.full((n_envs, 3), float("inf"), dtype=gs.tc_float, device=gs.device)
+            aabb_max = torch.full((n_envs, 3), float("-inf"), dtype=gs.tc_float, device=gs.device)
+            for geom in self.geoms:
+                # See RigidLink.get_AABB
+                geom_aabb = geom.get_AABB().expand((self._solver.n_envs, 2, 3))
+                active_envs_mask = geom.active_envs_mask[envs_idx] if geom.active_envs_mask is not None else ()
+                aabb_min[active_envs_mask] = torch.minimum(
+                    aabb_min[active_envs_mask], geom_aabb[envs_idx[active_envs_mask], 0]
+                )
+                aabb_max[active_envs_mask] = torch.maximum(
+                    aabb_max[active_envs_mask], geom_aabb[envs_idx[active_envs_mask], 1]
+                )
+            return torch.stack((aabb_min, aabb_max), dim=-2)
 
-        Returns
-        -------
-        quat : torch.Tensor, shape (4,) or (n_envs, 4)
-            The quaternion of the entity's base link.
-        """
-        return self._solver.get_links_quat(self._base_links_idx, envs_idx, unsafe=unsafe).squeeze(-2)
+        # Compute the AABB on-the-fly based on the positions of all the vertices
+        verts = self.get_verts()[envs_idx if envs_idx is not None else ()]
+        return torch.stack((verts.min(dim=-2).values, verts.max(dim=-2).values), dim=-2)
 
-    @gs.assert_built
-    def get_vel(self, envs_idx=None, *, unsafe=False):
-        """
-        Returns linear velocity of the entity's base link.
-
-        Parameters
-        ----------
-        envs_idx : None | array_like, optional
-            The indices of the environments. If None, all environments will be considered. Defaults to None.
-
-        Returns
-        -------
-        vel : torch.Tensor, shape (3,) or (n_envs, 3)
-            The linear velocity of the entity's base link.
-        """
-        return self._solver.get_links_vel(self._base_links_idx, envs_idx, unsafe=unsafe).squeeze(-2)
-
-    @gs.assert_built
-    def get_ang(self, envs_idx=None, *, unsafe=False):
-        """
-        Returns angular velocity of the entity's base link.
-
-        Parameters
-        ----------
-        envs_idx : None | array_like, optional
-            The indices of the environments. If None, all environments will be considered. Defaults to None.
-
-        Returns
-        -------
-        ang : torch.Tensor, shape (3,) or (n_envs, 3)
-            The angular velocity of the entity's base link.
-        """
-        return self._solver.get_links_ang(self._base_links_idx, envs_idx, unsafe=unsafe).squeeze(-2)
+    def get_aabb(self):
+        raise DeprecationError("This method has been removed. Please use 'get_AABB()' instead.")
 
     @gs.assert_built
     def get_links_pos(
@@ -1633,8 +2080,8 @@ class RigidEntity(Entity):
         links_idx_local=None,
         envs_idx=None,
         *,
-        ref: Literal["link_origin", "link_com", "root_com"] = "link_origin",
-        unsafe=False,
+        ref: link_ref_frame = link_ref_frame.link_origin,
+        relative=True,
     ):
         """
         Returns the position of a given reference point for all the entity's links.
@@ -1645,48 +2092,29 @@ class RigidEntity(Entity):
             The indices of the links. Defaults to None.
         envs_idx : None | array_like, optional
             The indices of the environments. If None, all environments will be considered. Defaults to None.
-        ref: "link_origin" | "link_com" | "root_com"
-            The reference point being used to express the position of each link.
-            * "root_com": center of mass of the sub-entities to which the link belongs. As a reminder, a single
-              kinematic tree (aka. 'RigidEntity') may compromise multiple "physical" entities, i.e. a kinematic tree
-              that may have at most one free joint, at its root.
+        ref: gs.link_ref_frame, optional
+            The reference point used to express the position of each link: its origin ('link_origin'), its center of
+            mass ('link_COM'), or the center of mass of the sub-entity it belongs to ('root_COM'). A single
+            'RigidEntity' may comprise several physical sub-entities, each a kinematic sub-tree with at most one free
+            joint at its root. Defaults to 'link_origin'.
+        relative : bool, optional
+            Whether to report the position of the authored link origin rather than of the internal link origin used by
+            the solver. The internal link origin is the authored one moved by the morph 'offset_pos' / 'offset_quat'
+            and, on a free root link with 'align=True', by the inertial alignment. Only
+            'ref=gs.link_ref_frame.link_origin' is affected, since the offset is defined on the link origin. Defaults to
+            True.
 
         Returns
         -------
         pos : torch.Tensor, shape (n_links, 3) or (n_envs, n_links, 3)
             The position of all the entity's links.
         """
-        links_idx = self._get_idx(links_idx_local, self.n_links, self._link_start, unsafe=True)
-        return self._solver.get_links_pos(links_idx, envs_idx, ref=ref, unsafe=unsafe)
-
-    @gs.assert_built
-    def get_links_quat(self, links_idx_local=None, envs_idx=None, *, unsafe=False):
-        """
-        Returns quaternion of all the entity's links.
-
-        Parameters
-        ----------
-        links_idx_local : None | array_like
-            The indices of the links. Defaults to None.
-        envs_idx : None | array_like, optional
-            The indices of the environments. If None, all environments will be considered. Defaults to None.
-
-        Returns
-        -------
-        quat : torch.Tensor, shape (n_links, 4) or (n_envs, n_links, 4)
-            The quaternion of all the entity's links.
-        """
-        links_idx = self._get_idx(links_idx_local, self.n_links, self._link_start, unsafe=True)
-        return self._solver.get_links_quat(links_idx, envs_idx, unsafe=unsafe)
+        links_idx = self._get_global_idx(links_idx_local, self.n_links, self._link_start, unsafe=True)
+        return self._solver.get_links_pos(links_idx, envs_idx, ref=ref, relative=relative)
 
     @gs.assert_built
     def get_links_vel(
-        self,
-        links_idx_local=None,
-        envs_idx=None,
-        *,
-        ref: Literal["link_origin", "link_com"] = "link_origin",
-        unsafe=False,
+        self, links_idx_local=None, envs_idx=None, *, ref: link_ref_frame = link_ref_frame.link_origin, relative=True
     ):
         """
         Returns linear velocity of all the entity's links expressed at a given reference position in world coordinates.
@@ -1697,21 +2125,28 @@ class RigidEntity(Entity):
             The indices of the links. Defaults to None.
         envs_idx : None | array_like, optional
             The indices of the environments. If None, all environments will be considered. Defaults to None.
-        ref: "link_origin" | "link_com"
-            The reference point being used to expressed the velocity of each link.
+        ref: gs.link_ref_frame, optional
+            The reference point used to express the velocity of each link: its origin ('link_origin') or its center of
+            mass ('link_COM'). Defaults to 'link_origin'.
+        relative : bool, optional
+            Whether to report the velocity of the authored link origin rather than of the internal link origin used by
+            the solver. The internal link origin is the authored one moved by the world-frame vector 'd'. That
+            displacement composes the morph 'offset_pos' / 'offset_quat' and, on a free root link with 'align=True', the
+            inertial alignment. Both readings are expressed in world coordinates and differ by the transport 'omega x
+            d'. Only 'ref=gs.link_ref_frame.link_origin' is affected. Defaults to True.
 
         Returns
         -------
         vel : torch.Tensor, shape (n_links, 3) or (n_envs, n_links, 3)
             The linear velocity of all the entity's links.
         """
-        links_idx = self._get_idx(links_idx_local, self.n_links, self._link_start, unsafe=True)
-        return self._solver.get_links_vel(links_idx, envs_idx, ref=ref, unsafe=unsafe)
+        links_idx = self._get_global_idx(links_idx_local, self.n_links, self._link_start, unsafe=True)
+        return self._solver.get_links_vel(links_idx, envs_idx, ref=ref, relative=relative)
 
     @gs.assert_built
-    def get_links_ang(self, links_idx_local=None, envs_idx=None, *, unsafe=False):
+    def get_links_acc(self, links_idx_local=None, envs_idx=None, *, relative=True):
         """
-        Returns angular velocity of all the entity's links in world coordinates.
+        Returns classical linear acceleration of all the entity's links expressed at their origin in world coordinates.
 
         Parameters
         ----------
@@ -1719,69 +2154,172 @@ class RigidEntity(Entity):
             The indices of the links. Defaults to None.
         envs_idx : None | array_like, optional
             The indices of the environments. If None, all environments will be considered. Defaults to None.
+        relative : bool, optional
+            Whether to report the acceleration of the authored link origin rather than of the internal link origin used
+            by the solver. The internal link origin is the authored one moved by the world-frame vector 'd'. That
+            displacement composes the morph 'offset_pos' / 'offset_quat' and, on a free root link with 'align=True', the
+            inertial alignment. Both readings are expressed in world coordinates and differ by the transport 'alpha x d
+            + omega x (omega x d)'. Defaults to True.
 
         Returns
         -------
-        ang : torch.Tensor, shape (n_links, 3) or (n_envs, n_links, 3)
-            The angular velocity of all the entity's links.
+        acc : torch.Tensor | None, shape (n_links, 3) or (n_envs, n_links, 3)
+            The classical linear acceleration of all the entity's links.
+            None after a change of the state or of the model, until the next step computes it anew.
         """
-        links_idx = self._get_idx(links_idx_local, self.n_links, self._link_start, unsafe=True)
-        return self._solver.get_links_ang(links_idx, envs_idx, unsafe=unsafe)
+        links_idx = self._get_global_idx(links_idx_local, self.n_links, self._link_start, unsafe=True)
+        return self._solver.get_links_acc(links_idx, envs_idx, relative=relative)
 
     @gs.assert_built
-    def get_links_acc(self, links_idx_local=None, envs_idx=None, *, unsafe=False):
+    def get_links_acc_ang(self, links_idx_local=None, envs_idx=None):
+        links_idx = self._get_global_idx(links_idx_local, self.n_links, self._link_start, unsafe=True)
+        return self._solver.get_links_acc_ang(links_idx, envs_idx)
+
+    @gs.assert_built
+    def apply_links_external_wrench(
+        self,
+        force=None,
+        torque=None,
+        links_idx_local=None,
+        envs_idx=None,
+        *,
+        pos=None,
+        ref: link_ref_frame = link_ref_frame.link_origin,
+        local: bool = False,
+    ):
         """
-        Returns true linear acceleration (aka. "classical acceleration") of the specified entity's links expressed at
-        their respective origin in world coordinates.
+        Apply an external wrench over one simulation step on a set of the entity's links.
 
         Parameters
         ----------
-        links_idx_local : None | array_like
-            The indices of the links. Defaults to None.
+        force : None | array_like, optional
+            The linear force to apply. None for a pure torque. Defaults to None.
+        torque : None | array_like, optional
+            The torque to apply, on top of the moment induced by the linear force. Defaults to None.
+        links_idx_local : None | array_like, optional
+            The indices of the links. None to specify all the entity's links. Defaults to None.
         envs_idx : None | array_like, optional
             The indices of the environments. If None, all environments will be considered. Defaults to None.
-
-        Returns
-        -------
-        acc : torch.Tensor, shape (n_links, 3) or (n_envs, n_links, 3)
-            The linear classical acceleration of the specified entity's links.
+        pos : None | array_like, optional
+            Where the linear force is applied, which sets the moment arm of the induced torque. With `local=True`, an
+            offset from the origin of the `ref` frame, so the point follows each link as it moves; otherwise a world
+            position. None applies the force at the origin of the `ref` frame. Defaults to None.
+        ref: gs.link_ref_frame, optional
+            The reference frame: the origin of each link ('link_origin'), or its center of mass ('link_COM'). It fixes
+            where the linear force acts when `pos` is None, and the axes of the input coordinates when `local=True`.
+            Defaults to 'link_origin'.
+        local: bool, optional
+            Whether `force`, `torque` and `pos` are expressed in the coordinates of the `ref` frame rather than the
+            world frame, a convenience to set a world wrench from local coordinates. The wrench is converted to world
+            when the call is made and held constant in world over the substeps of the step, so it does not turn with the
+            link during the step. Defaults to False.
         """
-        links_idx = self._get_idx(links_idx_local, self.n_links, self._link_start, unsafe=True)
-        return self._solver.get_links_acc(links_idx, envs_idx, unsafe=unsafe)
+        links_idx = self._get_global_idx(links_idx_local, self.n_links, self._link_start, unsafe=True)
+        self._solver.apply_links_external_wrench(force, torque, links_idx, envs_idx, pos=pos, ref=ref, local=local)
+
+    # ------------------------------------------------------------------------------------
+    # ----------------------------- links mass properties --------------------------------
+    # ------------------------------------------------------------------------------------
 
     @gs.assert_built
-    def get_links_acc_ang(self, links_idx_local=None, envs_idx=None, *, unsafe=False):
+    def get_links_mass(self, links_idx_local=None, envs_idx=None):
         """
-        Returns angular acceleration of the specified entity's links expressed at their respective origin in world
-        coordinates.
+        Get the mass of each link, in kg.
 
         Parameters
         ----------
-        links_idx_local : None | array_like
-            The indices of the links. Defaults to None.
+        links_idx_local : None | array_like, optional
+            The indices of the links on this entity. If None, all links are considered. Defaults to None.
         envs_idx : None | array_like, optional
-            The indices of the environments. If None, all environments will be considered. Defaults to None.
+            The indices of the environments. If None, all environments are returned. Defaults to None.
 
         Returns
         -------
-        acc : torch.Tensor, shape (n_links, 3) or (n_envs, n_links, 3)
-            The linear classical acceleration of the specified entity's links.
+        mass : torch.Tensor, shape (n_links,) or (n_envs, n_links)
+            The mass of each link, per environment for a scene whose link info is batched.
         """
-        links_idx = self._get_idx(links_idx_local, self.n_links, self._link_start, unsafe=True)
-        return self._solver.get_links_acc_ang(links_idx, envs_idx, unsafe=unsafe)
+        links_idx = self._get_global_idx(links_idx_local, self.n_links, self._link_start, unsafe=True)
+        return self._solver.get_links_mass(links_idx, envs_idx)
 
     @gs.assert_built
-    def get_links_inertial_mass(self, links_idx_local=None, envs_idx=None, *, unsafe=False):
-        links_idx = self._get_idx(links_idx_local, self.n_links, self._link_start, unsafe=True)
-        return self._solver.get_links_inertial_mass(links_idx, envs_idx, unsafe=unsafe)
+    def get_links_COM(self, links_idx_local=None, envs_idx=None):
+        """
+        Get the center of mass (COM) of each link, as an offset in its local frame.
+
+        That local frame is the one specified by the morph, except for a floating-base link loaded with `align=True`:
+        Genesis then moves its origin onto the center of mass and rotates its axes onto the principal axes of inertia,
+        so the offset returned for such a link is zero.
+
+        Parameters
+        ----------
+        links_idx_local : None | array_like, optional
+            The indices of the links on this entity. If None, all links are considered. Defaults to None.
+        envs_idx : None | array_like, optional
+            The indices of the environments. If None, all environments are returned. Defaults to None.
+
+        Returns
+        -------
+        com : torch.Tensor, shape (n_links, 3) or (n_envs, n_links, 3)
+            The center of mass of each link, per environment for a scene whose link info is batched.
+        """
+        links_idx = self._get_global_idx(links_idx_local, self.n_links, self._link_start, unsafe=True)
+        return self._solver.get_links_COM(links_idx, envs_idx)
 
     @gs.assert_built
-    def get_links_invweight(self, links_idx_local=None, envs_idx=None, *, unsafe=False):
-        links_idx = self._get_idx(links_idx_local, self.n_links, self._link_start, unsafe=True)
-        return self._solver.get_links_invweight(links_idx, envs_idx, unsafe=unsafe)
+    def get_links_inertia(self, links_idx_local=None, envs_idx=None):
+        """
+        Get the inertia matrix of each link, expressed in its inertial frame.
+
+        Parameters
+        ----------
+        links_idx_local : None | array_like, optional
+            The indices of the links on this entity. If None, all links are considered. Defaults to None.
+        envs_idx : None | array_like, optional
+            The indices of the environments. If None, all environments are returned. Defaults to None.
+
+        Returns
+        -------
+        inertia : torch.Tensor, shape (n_links, 3, 3) or (n_envs, n_links, 3, 3)
+            The inertia matrix of each link, per environment for a scene whose link info is batched.
+        """
+        links_idx = self._get_global_idx(links_idx_local, self.n_links, self._link_start, unsafe=True)
+        return self._solver.get_links_inertia(links_idx, envs_idx)
 
     @gs.assert_built
-    def set_pos(self, pos, envs_idx=None, *, relative=False, zero_velocity=True, unsafe=False):
+    def get_links_invweight(self, links_idx_local=None, envs_idx=None):
+        """
+        Get the constraint inverse weights of each link: one for forces, one for torques.
+
+        The constraint solver models contacts, joint limits and equalities softly, and the regularization it adds to a
+        row is proportional to the inverse weights of the links that row couples. That normalizes the row by the
+        acceleration a unit impulse produces on them, so these weights change the solution the solve converges to. In
+        practice, they are tuned to make the solver parameters independent of how heavy the bodies are. These
+        regularization parameters are computed from the mass, the center of mass and the inertia of a link, and from the
+        armature of the degrees of freedom between it and the root of its tree, and are recomputed whenever one of these
+        quantities changes.
+
+        Parameters
+        ----------
+        links_idx_local : None | array_like, optional
+            The indices of the links on this entity. If None, all links are considered. Defaults to None.
+        envs_idx : None | array_like, optional
+            The indices of the environments. If None, all environments are returned. Defaults to None.
+
+        Returns
+        -------
+        invweight : torch.Tensor, shape (n_links, 2) or (n_envs, n_links, 2)
+            The translational and rotational inverse weight of each link, per environment for a scene whose link info
+            is batched.
+        """
+        links_idx = self._get_global_idx(links_idx_local, self.n_links, self._link_start, unsafe=True)
+        return self._solver.get_links_invweight(links_idx, envs_idx)
+
+    # ------------------------------------------------------------------------------------
+    # ----------------------------- base pos/quat get/set --------------------------------
+    # ------------------------------------------------------------------------------------
+
+    @gs.assert_built
+    def set_pos(self, pos, envs_idx=None, *, zero_velocity=True, relative=True):
         """
         Set position of the entity's base link.
 
@@ -1789,33 +2327,30 @@ class RigidEntity(Entity):
         ----------
         pos : array_like
             The position to set.
-        relative : bool, optional
-            Whether the position to set is absolute or relative to the initial (not current!) position. Defaults to
-            False.
+        envs_idx : None | array_like, optional
+            The indices of the environments. If None, all environments will be considered. Defaults to None.
         zero_velocity : bool, optional
             Whether to zero the velocity of all the entity's dofs. Defaults to True. This is a safety measure after a
             sudden change in entity pose.
-        envs_idx : None | array_like, optional
-            The indices of the environments. If None, all environments will be considered. Defaults to None.
+        relative : bool, optional
+            Whether 'pos' places the authored link origin rather than directly the internal link origin used by the
+            solver. The internal link origin is the authored one moved by the morph 'offset_pos' / 'offset_quat' and, on
+            a free root link with 'align=True', by the inertial alignment. Defaults to True.
         """
-        if not unsafe:
-            _pos = torch.as_tensor(pos, dtype=gs.tc_float, device=gs.device).contiguous()
-            if _pos is not pos:
-                gs.logger.debug(ALLOCATE_TENSOR_WARNING)
-            pos = _pos
-        self._solver.set_base_links_pos(
-            pos.unsqueeze(-2),
-            self._base_links_idx,
-            envs_idx,
-            relative=relative,
-            unsafe=unsafe,
-            skip_forward=zero_velocity,
-        )
-        if zero_velocity:
-            self.zero_all_dofs_velocity(envs_idx, unsafe=unsafe)
+        from genesis.engine.couplers import IPCCoupler
+
+        if (
+            isinstance(self._solver.sim.coupler, IPCCoupler)
+            and self.material.coup_type is not None
+            and self.base_link.is_fixed
+        ):
+            gs.raise_exception(
+                "This method is only supported by `RigidMaterial.coup_type=None` for fixed-based rigid entities."
+            )
+        super().set_pos(pos, envs_idx, zero_velocity=zero_velocity, relative=relative)
 
     @gs.assert_built
-    def set_quat(self, quat, envs_idx=None, *, relative=False, zero_velocity=True, unsafe=False):
+    def set_quat(self, quat, envs_idx=None, *, zero_velocity=True, relative=True):
         """
         Set quaternion of the entity's base link.
 
@@ -1823,139 +2358,67 @@ class RigidEntity(Entity):
         ----------
         quat : array_like
             The quaternion to set.
-        relative : bool, optional
-            Whether the quaternion to set is absolute or relative to the initial (not current!) quaternion. Defaults to
-            False.
+        envs_idx : None | array_like, optional
+            The indices of the environments. If None, all environments will be considered. Defaults to None.
         zero_velocity : bool, optional
             Whether to zero the velocity of all the entity's dofs. Defaults to True. This is a safety measure after a
             sudden change in entity pose.
-        envs_idx : None | array_like, optional
-            The indices of the environments. If None, all environments will be considered. Defaults to None.
+        relative : bool, optional
+            Whether 'quat' orients the authored link origin rather than directly the internal link origin used by the
+            solver. The internal link origin is the authored one moved by the morph 'offset_pos' / 'offset_quat' and, on
+            a free root link with 'align=True', by the inertial alignment. Defaults to True.
         """
-        if not unsafe:
-            _quat = torch.as_tensor(quat, dtype=gs.tc_float, device=gs.device).contiguous()
-            if _quat is not quat:
-                gs.logger.debug(ALLOCATE_TENSOR_WARNING)
-            quat = _quat
-        self._solver.set_base_links_quat(
-            quat.unsqueeze(-2),
-            self._base_links_idx,
-            envs_idx,
-            relative=relative,
-            unsafe=unsafe,
-            skip_forward=zero_velocity,
-        )
-        if zero_velocity:
-            self.zero_all_dofs_velocity(envs_idx, unsafe=unsafe)
+        from genesis.engine.couplers import IPCCoupler
+
+        if (
+            isinstance(self._solver.sim.coupler, IPCCoupler)
+            and self.material.coup_type is not None
+            and self.base_link.is_fixed
+        ):
+            gs.raise_exception(
+                "This method is only supported by `RigidMaterial.coup_type=None` for fixed-based rigid entities."
+            )
+        super().set_quat(quat, envs_idx, zero_velocity=zero_velocity, relative=relative)
 
     @gs.assert_built
-    def get_verts(self):
+    def get_verts(self) -> torch.Tensor:
         """
-        Get the all vertices of the entity (using collision geoms).
+        Get the all vertices of the entity based on collision geometries.
 
         Returns
         -------
-        verts : torch.Tensor, shape (n_verts, 3) or (n_envs, n_verts, 3)
-            The vertices of the entity (using collision geoms).
+        verts : torch.Tensor, shape (n_envs, n_verts, 3)
+            The vertices of the entity.
         """
+        if self._is_heterogeneous:
+            gs.raise_exception("This method is not supported by heterogeneous entities.")
 
-        self._update_verts_for_geom()
-        if self.is_free:
-            tensor = torch.empty(
-                self._solver._batch_shape((self.n_verts, 3), True), dtype=gs.tc_float, device=gs.device
-            )
-            self._kernel_get_free_verts(tensor)
-            if self._solver.n_envs == 0:
-                tensor = tensor.squeeze(0)
-        else:
-            tensor = torch.empty((self.n_verts, 3), dtype=gs.tc_float, device=gs.device)
-            self._kernel_get_fixed_verts(tensor)
-        return tensor
+        self._solver.update_verts_for_geoms(slice(self.geom_start, self.geom_end))
 
-    @gs.assert_built
-    def _update_verts_for_geom(self):
-        for i_g_ in range(self.n_geoms):
-            i_g = i_g_ + self._geom_start
-            self._solver.update_verts_for_geom(i_g)
-
-    @ti.kernel
-    def _kernel_get_free_verts(self, tensor: ti.types.ndarray()):
-        for i, j, b in ti.ndrange(self.n_verts, 3, self._solver._B):
-            idx_vert = i + self._verts_state_start
-            tensor[b, i, j] = self._solver.free_verts_state.pos[idx_vert, b][j]
-
-    @ti.kernel
-    def _kernel_get_fixed_verts(self, tensor: ti.types.ndarray()):
-        for i, j in ti.ndrange(self.n_verts, 3):
-            idx_vert = i + self._verts_state_start
-            tensor[i, j] = self._solver.fixed_verts_state.pos[idx_vert][j]
-
-    @gs.assert_built
-    def get_AABB(self):
-        """
-        Get the axis-aligned bounding box (AABB) of the entity (using collision geoms).
-
-        Returns
-        -------
-        AABB : torch.Tensor, shape (2, 3) or (n_envs, 2, 3)
-            The axis-aligned bounding box (AABB) of the entity (using collision geoms).
-        """
-        if self.n_geoms == 0:
-            gs.raise_exception("Entity has no geoms.")
-
-        verts = self.get_verts()
-        AABB = torch.concatenate(
-            [verts.min(axis=-2, keepdim=True)[0], verts.max(axis=-2, keepdim=True)[0]],
-            axis=-2,
+        n_fixed_verts, n_free_verts = len(self._fixed_verts_idx_local), len(self._free_verts_idx_local)
+        verts_pos = torch.empty(
+            (self._solver.n_envs_, n_fixed_verts + n_free_verts, 3), dtype=gs.tc_float, device=gs.device
         )
-        return AABB
 
-    def _get_idx(self, idx_local, idx_local_max, idx_global_start=0, *, unsafe=False):
-        # Handling default argument and special cases
-        if idx_local is None:
-            if unsafe:
-                idx_global = slice(idx_global_start, idx_local_max + idx_global_start)
-            else:
-                idx_global = range(idx_global_start, idx_local_max + idx_global_start)
-        elif isinstance(idx_local, (range, slice)):
-            idx_global = range(
-                (idx_local.start or 0) + idx_global_start,
-                (idx_local.stop if idx_local.stop is not None else idx_local_max) + idx_global_start,
-                idx_local.step or 1,
-            )
-        elif isinstance(idx_local, (int, np.integer)):
-            idx_global = idx_local + idx_global_start
-        elif isinstance(idx_local, (list, tuple)):
-            try:
-                idx_global = [i + idx_global_start for i in idx_local]
-            except TypeError:
-                gs.raise_exception("Expecting a sequence of integers for `idx_local`.")
-        else:
-            # Increment may be slow when dealing with heterogenuous data, so it must be avoided if possible
-            if idx_global_start > 0:
-                idx_global = idx_local + idx_global_start
-            else:
-                idx_global = idx_local
+        if n_fixed_verts > 0:
+            verts_idx = slice(self._fixed_verts_state_start, self._fixed_verts_state_start + n_fixed_verts)
+            fixed_verts_pos = qd_to_torch(self._solver.dyn_state.fixed_verts.pos, verts_idx)
+            verts_pos[:, self._fixed_verts_idx_local] = fixed_verts_pos
+        if n_free_verts > 0:
+            verts_idx = slice(self._free_verts_state_start, self._free_verts_state_start + n_free_verts)
+            free_verts_pos = qd_to_torch(self._solver.dyn_state.free_verts.pos, None, verts_idx, transpose=True)
+            verts_pos[:, self._free_verts_idx_local] = free_verts_pos
 
-        # Early return if unsafe
-        if unsafe:
-            return idx_global
+        if self._solver.n_envs == 0:
+            verts_pos = verts_pos[0]
+        return verts_pos
 
-        # Perform a bunch of sanity checks
-        _idx_global = torch.as_tensor(idx_global, dtype=gs.tc_int, device=gs.device).contiguous()
-        if _idx_global is not idx_global:
-            gs.logger.debug(ALLOCATE_TENSOR_WARNING)
-        idx_global = torch.atleast_1d(_idx_global)
-
-        if idx_global.ndim != 1:
-            gs.raise_exception("Expecting a 1D tensor for `idx_local`.")
-        if (idx_global < 0).any() or (idx_global >= idx_global_start + idx_local_max).any():
-            gs.raise_exception("`idx_local` exceeds valid range.")
-
-        return idx_global
+    # ------------------------------------------------------------------------------------
+    # --------------------------------- qpos get/set -------------------------------------
+    # ------------------------------------------------------------------------------------
 
     @gs.assert_built
-    def set_qpos(self, qpos, qs_idx_local=None, envs_idx=None, *, zero_velocity=True, unsafe=False):
+    def set_qpos(self, qpos, qs_idx_local=None, envs_idx=None, *, zero_velocity=True):
         """
         Set the entity's qpos.
 
@@ -1964,19 +2427,22 @@ class RigidEntity(Entity):
         qpos : array_like
             The qpos to set.
         qs_idx_local : None | array_like, optional
-            The indices of the qpos to set. If None, all qpos will be set. Note that here this uses the local `q_idx`, not the scene-level one. Defaults to None.
+            The indices of the qpos to set. If None, all qpos will be set. Note that here this uses the local `q_idx`,
+            not the scene-level one. Defaults to None.
         envs_idx : None | array_like, optional
             The indices of the environments. If None, all environments will be considered. Defaults to None.
         zero_velocity : bool, optional
-            Whether to zero the velocity of all the entity's dofs. Defaults to True. This is a safety measure after a sudden change in entity pose.
+            Whether to zero the velocity of all the entity's dofs. Defaults to True. This is a safety measure after a
+            sudden change in entity pose.
         """
-        qs_idx = self._get_idx(qs_idx_local, self.n_qs, self._q_start, unsafe=True)
-        self._solver.set_qpos(qpos, qs_idx, envs_idx, unsafe=unsafe, skip_forward=zero_velocity)
-        if zero_velocity:
-            self.zero_all_dofs_velocity(envs_idx, unsafe=unsafe)
+        from genesis.engine.couplers import IPCCoupler
+
+        if isinstance(self._solver.sim.coupler, IPCCoupler) and self.material.coup_type == "external_articulation":
+            gs.raise_exception("This method is not supported by `RigidMaterial.coup_type='external_articulation'`.")
+        super().set_qpos(qpos, qs_idx_local, envs_idx, zero_velocity=zero_velocity)
 
     @gs.assert_built
-    def set_dofs_kp(self, kp, dofs_idx_local=None, envs_idx=None, *, unsafe=False):
+    def set_dofs_kp(self, kp, dofs_idx_local=None, envs_idx=None):
         """
         Set the entity's dofs' positional gains for the PD controller.
 
@@ -1989,11 +2455,11 @@ class RigidEntity(Entity):
         envs_idx : None | array_like, optional
             The indices of the environments. If None, all environments will be considered. Defaults to None.
         """
-        dofs_idx = self._get_idx(dofs_idx_local, self.n_dofs, self._dof_start, unsafe=True)
-        self._solver.set_dofs_kp(kp, dofs_idx, envs_idx, unsafe=unsafe)
+        dofs_idx = self._get_global_idx(dofs_idx_local, self.n_dofs, self._dof_start, unsafe=True)
+        self._solver.set_dofs_kp(kp, dofs_idx, envs_idx)
 
     @gs.assert_built
-    def set_dofs_kv(self, kv, dofs_idx_local=None, envs_idx=None, *, unsafe=False):
+    def set_dofs_kv(self, kv, dofs_idx_local=None, envs_idx=None):
         """
         Set the entity's dofs' velocity gains for the PD controller.
 
@@ -2006,11 +2472,49 @@ class RigidEntity(Entity):
         envs_idx : None | array_like, optional
             The indices of the environments. If None, all environments will be considered. Defaults to None.
         """
-        dofs_idx = self._get_idx(dofs_idx_local, self.n_dofs, self._dof_start, unsafe=True)
-        self._solver.set_dofs_kv(kv, dofs_idx, envs_idx, unsafe=unsafe)
+        dofs_idx = self._get_global_idx(dofs_idx_local, self.n_dofs, self._dof_start, unsafe=True)
+        self._solver.set_dofs_kv(kv, dofs_idx, envs_idx)
 
     @gs.assert_built
-    def set_dofs_force_range(self, lower, upper, dofs_idx_local=None, envs_idx=None, *, unsafe=False):
+    def set_dofs_act_gain(self, act_gain, dofs_idx_local=None, envs_idx=None):
+        """
+        Set the actuator gain for the entity's dofs. Invalidates PD-reducibility.
+
+        Parameters
+        ----------
+        act_gain : array_like
+            The actuator gain values.
+        dofs_idx_local : None | array_like, optional
+            The indices of the dofs. Defaults to None.
+        envs_idx : None | array_like, optional
+            The indices of the environments. Defaults to None.
+        """
+        dofs_idx = self._get_global_idx(dofs_idx_local, self.n_dofs, self._dof_start, unsafe=True)
+        self._solver.set_dofs_act_gain(act_gain, dofs_idx, envs_idx)
+
+    @gs.assert_built
+    def set_dofs_act_bias(self, bias0, bias1, bias2, dofs_idx_local=None, envs_idx=None):
+        """
+        Set the actuator bias for the entity's dofs.
+
+        Parameters
+        ----------
+        bias0 : array_like
+            Constant bias term.
+        bias1 : array_like
+            Position coefficient.
+        bias2 : array_like
+            Velocity coefficient.
+        dofs_idx_local : None | array_like, optional
+            The indices of the dofs. Defaults to None.
+        envs_idx : None | array_like, optional
+            The indices of the environments. Defaults to None.
+        """
+        dofs_idx = self._get_global_idx(dofs_idx_local, self.n_dofs, self._dof_start, unsafe=True)
+        self._solver.set_dofs_act_bias(bias0, bias1, bias2, dofs_idx, envs_idx)
+
+    @gs.assert_built
+    def set_dofs_force_range(self, lower, upper, dofs_idx_local=None, envs_idx=None):
         """
         Set the entity's dofs' force range.
 
@@ -2025,48 +2529,54 @@ class RigidEntity(Entity):
         envs_idx : None | array_like, optional
             The indices of the environments. If None, all environments will be considered. Defaults to None.
         """
-        dofs_idx = self._get_idx(dofs_idx_local, self.n_dofs, self._dof_start, unsafe=True)
-        self._solver.set_dofs_force_range(lower, upper, dofs_idx, envs_idx, unsafe=unsafe)
+        dofs_idx = self._get_global_idx(dofs_idx_local, self.n_dofs, self._dof_start, unsafe=True)
+        self._solver.set_dofs_force_range(lower, upper, dofs_idx, envs_idx)
 
     @gs.assert_built
-    def set_dofs_stiffness(self, stiffness, dofs_idx_local=None, envs_idx=None, *, unsafe=False):
-        dofs_idx = self._get_idx(dofs_idx_local, self.n_dofs, self._dof_start, unsafe=True)
-        self._solver.set_dofs_stiffness(stiffness, dofs_idx, envs_idx, unsafe=unsafe)
-
-    @gs.assert_built
-    def set_dofs_invweight(self, invweight, dofs_idx_local=None, envs_idx=None, *, unsafe=False):
-        dofs_idx = self._get_idx(dofs_idx_local, self.n_dofs, self._dof_start, unsafe=True)
-        self._solver.set_dofs_invweight(invweight, dofs_idx, envs_idx, unsafe=unsafe)
-
-    @gs.assert_built
-    def set_dofs_armature(self, armature, dofs_idx_local=None, envs_idx=None, *, unsafe=False):
-        dofs_idx = self._get_idx(dofs_idx_local, self.n_dofs, self._dof_start, unsafe=True)
-        self._solver.set_dofs_armature(armature, dofs_idx, envs_idx, unsafe=unsafe)
-
-    @gs.assert_built
-    def set_dofs_damping(self, damping, dofs_idx_local=None, envs_idx=None, *, unsafe=False):
-        dofs_idx = self._get_idx(dofs_idx_local, self.n_dofs, self._dof_start, unsafe=True)
-        self._solver.set_dofs_damping(damping, dofs_idx, envs_idx, unsafe=unsafe)
-
-    @gs.assert_built
-    def set_dofs_velocity(self, velocity=None, dofs_idx_local=None, envs_idx=None, *, unsafe=False):
+    def set_dofs_limit(self, lower, upper, dofs_idx_local=None, envs_idx=None):
         """
-        Set the entity's dofs' velocity.
+        Set the positional limits for the entity's dofs.
 
         Parameters
         ----------
-        velocity : array_like | None
-            The velocity to set. Zero if not specified.
+        lower : array_like
+            The lower positional limits.
+        upper : array_like
+            The upper positional limits.
         dofs_idx_local : None | array_like, optional
-            The indices of the dofs to set. If None, all dofs will be set. Note that here this uses the local `q_idx`, not the scene-level one. Defaults to None.
+            The indices of the dofs to set. If None, all dofs will be set. Note that these are local indices, not
+            scene-level indices. Defaults to None.
         envs_idx : None | array_like, optional
             The indices of the environments. If None, all environments will be considered. Defaults to None.
         """
-        dofs_idx = self._get_idx(dofs_idx_local, self.n_dofs, self._dof_start, unsafe=True)
-        self._solver.set_dofs_velocity(velocity, dofs_idx, envs_idx, skip_forward=False, unsafe=unsafe)
+        dofs_idx = self._get_global_idx(dofs_idx_local, self.n_dofs, self._dof_start, unsafe=True)
+        self._solver.set_dofs_limit(lower, upper, dofs_idx, envs_idx)
 
     @gs.assert_built
-    def set_dofs_frictionloss(self, frictionloss, dofs_idx_local=None, envs_idx=None, *, unsafe=False):
+    def set_dofs_stiffness(self, stiffness, dofs_idx_local=None, envs_idx=None):
+        dofs_idx = self._get_global_idx(dofs_idx_local, self.n_dofs, self._dof_start, unsafe=True)
+        self._solver.set_dofs_stiffness(stiffness, dofs_idx, envs_idx)
+
+    @gs.assert_built
+    def set_dofs_invweight(self, invweight, dofs_idx_local=None, envs_idx=None):
+        raise DeprecationError(
+            "This method has been removed because dof invweights are supposed to be a by-product of link properties "
+            "(mass, pose, and inertia matrix), joint placements, and dof armatures. Please consider using the "
+            "considering setters instead."
+        )
+
+    @gs.assert_built
+    def set_dofs_armature(self, armature, dofs_idx_local=None, envs_idx=None):
+        dofs_idx = self._get_global_idx(dofs_idx_local, self.n_dofs, self._dof_start, unsafe=True)
+        self._solver.set_dofs_armature(armature, dofs_idx, envs_idx)
+
+    @gs.assert_built
+    def set_dofs_damping(self, damping, dofs_idx_local=None, envs_idx=None):
+        dofs_idx = self._get_global_idx(dofs_idx_local, self.n_dofs, self._dof_start, unsafe=True)
+        self._solver.set_dofs_damping(damping, dofs_idx, envs_idx)
+
+    @gs.assert_built
+    def set_dofs_frictionloss(self, frictionloss, dofs_idx_local=None, envs_idx=None):
         """
         Set the entity's dofs' friction loss.
         Parameters
@@ -2078,11 +2588,15 @@ class RigidEntity(Entity):
         envs_idx : None | array_like, optional
             The indices of the environments. If None, all environments will be considered. Defaults to None.
         """
-        dofs_idx = self._get_idx(dofs_idx_local, self.n_dofs, self._dof_start, unsafe=True)
-        self._solver.set_dofs_frictionloss(frictionloss, dofs_idx, envs_idx, unsafe=unsafe)
+        dofs_idx = self._get_global_idx(dofs_idx_local, self.n_dofs, self._dof_start, unsafe=True)
+        self._solver.set_dofs_frictionloss(frictionloss, dofs_idx, envs_idx)
+
+    # ------------------------------------------------------------------------------------
+    # ----------------------------- DOF property setters ---------------------------------
+    # ------------------------------------------------------------------------------------
 
     @gs.assert_built
-    def set_dofs_position(self, position, dofs_idx_local=None, envs_idx=None, *, zero_velocity=True, unsafe=False):
+    def set_dofs_position(self, position, dofs_idx_local=None, envs_idx=None, *, zero_velocity=True):
         """
         Set the entity's dofs' position.
 
@@ -2091,19 +2605,26 @@ class RigidEntity(Entity):
         position : array_like
             The position to set.
         dofs_idx_local : None | array_like, optional
-            The indices of the dofs to set. If None, all dofs will be set. Note that here this uses the local `q_idx`, not the scene-level one. Defaults to None.
+            The indices of the dofs to set. If None, all dofs will be set. Note that here this uses the local `q_idx`,
+            not the scene-level one. Defaults to None.
         envs_idx : None | array_like, optional
             The indices of the environments. If None, all environments will be considered. Defaults to None.
         zero_velocity : bool, optional
-            Whether to zero the velocity of all the entity's dofs. Defaults to True. This is a safety measure after a sudden change in entity pose.
+            Whether to zero the velocity of all the entity's dofs. Defaults to True. This is a safety measure after a
+            sudden change in entity pose.
         """
-        dofs_idx = self._get_idx(dofs_idx_local, self.n_dofs, self._dof_start, unsafe=True)
-        self._solver.set_dofs_position(position, dofs_idx, envs_idx, unsafe=unsafe, skip_forward=zero_velocity)
-        if zero_velocity:
-            self.zero_all_dofs_velocity(envs_idx, unsafe=unsafe)
+        from genesis.engine.couplers import IPCCoupler
+
+        if isinstance(self._solver.sim.coupler, IPCCoupler) and self.material.coup_type == "external_articulation":
+            gs.raise_exception("This method is not supported by `RigidMaterial.coup_type='external_articulation'`.")
+        super().set_dofs_position(position, dofs_idx_local, envs_idx, zero_velocity=zero_velocity)
+
+    # ------------------------------------------------------------------------------------
+    # ---------------------------------- PD control --------------------------------------
+    # ------------------------------------------------------------------------------------
 
     @gs.assert_built
-    def control_dofs_force(self, force, dofs_idx_local=None, envs_idx=None, *, unsafe=False):
+    def control_dofs_force(self, force, dofs_idx_local=None, envs_idx=None):
         """
         Control the entity's dofs' motor force. This is used for force/torque control.
 
@@ -2116,11 +2637,16 @@ class RigidEntity(Entity):
         envs_idx : None | array_like, optional
             The indices of the environments. If None, all environments will be considered. Defaults to None.
         """
-        dofs_idx = self._get_idx(dofs_idx_local, self.n_dofs, self._dof_start, unsafe=True)
-        self._solver.control_dofs_force(force, dofs_idx, envs_idx, unsafe=unsafe)
+        from genesis.engine.couplers import IPCCoupler
+
+        if isinstance(self._solver.sim.coupler, IPCCoupler) and self.material.coup_type == "ipc_only":
+            gs.raise_exception("This method is not supported for `coup_type='ipc_only'` entities.")
+
+        dofs_idx = self._get_global_idx(dofs_idx_local, self.n_dofs, self._dof_start, unsafe=True)
+        self._solver.control_dofs_force(force, dofs_idx, envs_idx)
 
     @gs.assert_built
-    def control_dofs_velocity(self, velocity, dofs_idx_local=None, envs_idx=None, *, unsafe=False):
+    def control_dofs_velocity(self, velocity, dofs_idx_local=None, envs_idx=None):
         """
         Set the PD controller's target velocity for the entity's dofs. This is used for velocity control.
 
@@ -2133,50 +2659,68 @@ class RigidEntity(Entity):
         envs_idx : None | array_like, optional
             The indices of the environments. If None, all environments will be considered. Defaults to None.
         """
-        dofs_idx = self._get_idx(dofs_idx_local, self.n_dofs, self._dof_start, unsafe=True)
-        self._solver.control_dofs_velocity(velocity, dofs_idx, envs_idx, unsafe=unsafe)
+        from genesis.engine.couplers import IPCCoupler
+
+        if isinstance(self._solver.sim.coupler, IPCCoupler) and self.material.coup_type == "ipc_only":
+            gs.raise_exception("This method is not supported for `coup_type='ipc_only'` entities.")
+
+        dofs_idx = self._get_global_idx(dofs_idx_local, self.n_dofs, self._dof_start, unsafe=True)
+        self._solver.control_dofs_velocity(velocity, dofs_idx, envs_idx)
 
     @gs.assert_built
-    def control_dofs_position(self, position, dofs_idx_local=None, envs_idx=None, *, unsafe=False):
+    def control_dofs_position(self, position, dofs_idx_local=None, envs_idx=None):
         """
-        Set the PD controller's target position for the entity's dofs. This is used for position control.
+        Set the position controller's target position for the entity's dofs. The controller is a proportional term
+        plus a velocity damping term (virtual friction).
 
         Parameters
         ----------
         position : array_like
             The target position to set.
+        dofs_idx_local : array_like, optional
+            The indices of the dofs to control. If None, all dofs will be controlled. Note that here this uses the local `q_idx`, not the scene-level one. Defaults to None.
+        envs_idx : array_like, optional
+            The indices of the environments. If None, all environments will be considered. Defaults to None.
+        """
+        from genesis.engine.couplers import IPCCoupler
+
+        if isinstance(self._solver.sim.coupler, IPCCoupler) and self.material.coup_type == "ipc_only":
+            gs.raise_exception("This method is not supported for `coup_type='ipc_only'` entities.")
+
+        dofs_idx = self._get_global_idx(dofs_idx_local, self.n_dofs, self._dof_start, unsafe=True)
+        self._solver.control_dofs_position(position, dofs_idx, envs_idx)
+
+    @gs.assert_built
+    def control_dofs_position_velocity(self, position, velocity, dofs_idx_local=None, envs_idx=None):
+        """
+        Set a PD controller's target position and velocity for the entity's dofs. This is used for position control.
+
+        Parameters
+        ----------
+        position : array_like
+            The target position to set.
+        velocity : array_like
+            The target velocity
         dofs_idx_local : None | array_like, optional
             The indices of the dofs to control. If None, all dofs will be controlled. Note that here this uses the local `q_idx`, not the scene-level one. Defaults to None.
         envs_idx : None | array_like, optional
             The indices of the environments. If None, all environments will be considered. Defaults to None.
         """
-        dofs_idx = self._get_idx(dofs_idx_local, self.n_dofs, self._dof_start, unsafe=True)
-        self._solver.control_dofs_position(position, dofs_idx, envs_idx, unsafe=unsafe)
+        from genesis.engine.couplers import IPCCoupler
+
+        if isinstance(self._solver.sim.coupler, IPCCoupler) and self.material.coup_type == "ipc_only":
+            gs.raise_exception("This method is not supported for `coup_type='ipc_only'` entities.")
+
+        dofs_idx = self._get_global_idx(dofs_idx_local, self.n_dofs, self._dof_start, unsafe=True)
+        self._solver.control_dofs_position_velocity(position, velocity, dofs_idx, envs_idx)
 
     @gs.assert_built
-    def get_qpos(self, qs_idx_local=None, envs_idx=None, *, unsafe=False):
+    def get_dofs_control_force(self, dofs_idx_local=None, envs_idx=None):
         """
-        Get the entity's qpos.
+        Get the control force the last step applied to the entity's dofs, clamped to their force range.
 
-        Parameters
-        ----------
-        qs_idx_local : None | array_like, optional
-            The indices of the qpos to get. If None, all qpos will be returned. Note that here this uses the local `q_idx`, not the scene-level one. Defaults to None.
-        envs_idx : None | array_like, optional
-            The indices of the environments. If None, all environments will be considered. Defaults to None.
-
-        Returns
-        -------
-        qpos : torch.Tensor, shape (n_qs,) or (n_envs, n_qs)
-            The entity's qpos.
-        """
-        qs_idx = self._get_idx(qs_idx_local, self.n_qs, self._q_start, unsafe=True)
-        return self._solver.get_qpos(qs_idx, envs_idx, unsafe=unsafe)
-
-    @gs.assert_built
-    def get_dofs_control_force(self, dofs_idx_local=None, envs_idx=None, *, unsafe=False):
-        """
-        Get the entity's dofs' internal control force, computed based on the position/velocity control command.
+        A force is discontinuous at a step, so this getter reports it over the last step, like `get_dofs_force`. A target
+        set since then shows in the force of the next step.
 
         Parameters
         ----------
@@ -2187,20 +2731,45 @@ class RigidEntity(Entity):
 
         Returns
         -------
-        control_force : torch.Tensor, shape (n_dofs,) or (n_envs, n_dofs)
-            The entity's dofs' internal control force.
+        control_force : torch.Tensor | None, shape (n_dofs,) or (n_envs, n_dofs)
+            The control force of the entity's dofs.
+            None after a change of the state or of the model, until the next step computes it anew.
         """
-        dofs_idx = self._get_idx(dofs_idx_local, self.n_dofs, self._dof_start, unsafe=True)
-        return self._solver.get_dofs_control_force(dofs_idx, envs_idx, unsafe=unsafe)
+        dofs_idx = self._get_global_idx(dofs_idx_local, self.n_dofs, self._dof_start, unsafe=True)
+        return self._solver.get_dofs_control_force(dofs_idx, envs_idx)
 
     @gs.assert_built
-    def get_dofs_force(self, dofs_idx_local=None, envs_idx=None, *, unsafe=False):
+    def get_dofs_actuator_force(self, dofs_idx_local=None, envs_idx=None):
         """
-        Get the entity's dofs' internal force at the current time step.
+        Get the effort the last step transmitted to the entity's dofs at the actuator output, after gearbox losses.
 
-        Note
-        ----
-        Different from `get_dofs_control_force`, this function returns the actual internal force experienced by all the dofs at the current time step.
+        It is the control force of the step minus the armature-inertia load, plus the dissipative frictionloss and
+        passive damping efforts, a torque for revolute dofs and a force for prismatic ones.
+
+        Parameters
+        ----------
+        dofs_idx_local : None | array_like, optional
+            The local indices of the dofs within the entity. If None, all the dofs of the entity are returned.
+            Defaults to None.
+        envs_idx : None | array_like, optional
+            The indices of the environments. If None, all environments will be considered. Defaults to None.
+
+        Returns
+        -------
+        actuator_force : torch.Tensor | None, shape (n_dofs,) or (n_envs, n_dofs)
+            The actuator force of the entity's dofs.
+            None after a change of the state or of the model, until the next step computes it anew.
+        """
+        dofs_idx = self._get_global_idx(dofs_idx_local, self.n_dofs, self._dof_start, unsafe=True)
+        return self._solver.get_dofs_actuator_force(dofs_idx, envs_idx)
+
+    @gs.assert_built
+    def get_dofs_force(self, dofs_idx_local=None, envs_idx=None):
+        """
+        Get the smooth force on the entity's dofs over the last step.
+
+        It sums the control force the step applied and the passive forces of damping and stiffness, minus the bias
+        forces of gravity, Coriolis and centrifugal effects. Constraint, contact and external forces are left out.
 
         Parameters
         ----------
@@ -2211,54 +2780,40 @@ class RigidEntity(Entity):
 
         Returns
         -------
-        force : torch.Tensor, shape (n_dofs,) or (n_envs, n_dofs)
+        force : torch.Tensor | None, shape (n_dofs,) or (n_envs, n_dofs)
             The entity's dofs' force.
+            None after a change of the state or of the model, until the next step computes it anew.
         """
-        dofs_idx = self._get_idx(dofs_idx_local, self.n_dofs, self._dof_start, unsafe=True)
-        return self._solver.get_dofs_force(dofs_idx, envs_idx, unsafe=unsafe)
+        dofs_idx = self._get_global_idx(dofs_idx_local, self.n_dofs, self._dof_start, unsafe=True)
+        return self._solver.get_dofs_force(dofs_idx, envs_idx)
 
-    @gs.assert_built
-    def get_dofs_velocity(self, dofs_idx_local=None, envs_idx=None, *, unsafe=False):
+    def get_dofs_acc(self, dofs_idx_local=None, envs_idx=None):
         """
-        Get the entity's dofs' velocity.
+        Get the entity's dofs' acceleration at the current time step, the one the last step integrated.
 
         Parameters
         ----------
         dofs_idx_local : None | array_like, optional
-            The indices of the dofs to get. If None, all dofs will be returned. Note that here this uses the local `q_idx`, not the scene-level one. Defaults to None.
+            The indices of the dofs to get. If None, all dofs will be returned. Note that here this uses the local
+            `q_idx`, not the scene-level one. Defaults to None.
         envs_idx : None | array_like, optional
             The indices of the environments. If None, all environments will be considered. Defaults to None.
 
         Returns
         -------
-        velocity : torch.Tensor, shape (n_dofs,) or (n_envs, n_dofs)
-            The entity's dofs' velocity.
+        acc : torch.Tensor | None, shape (n_dofs,) or (n_envs, n_dofs)
+            The entity's dofs' acceleration.
+            None after a change of the state or of the model, until the next step computes it anew.
         """
-        dofs_idx = self._get_idx(dofs_idx_local, self.n_dofs, self._dof_start, unsafe=True)
-        return self._solver.get_dofs_velocity(dofs_idx, envs_idx, unsafe=unsafe)
+        dofs_idx = self._get_global_idx(dofs_idx_local, self.n_dofs, self._dof_start, unsafe=True)
+        return self._solver.get_dofs_acc(dofs_idx, envs_idx)
+
+    # ------------------------------------------------------------------------------------
+    # ----------------------------- DOF property getters ---------------------------------
+    # ------------------------------------------------------------------------------------
 
     @gs.assert_built
-    def get_dofs_position(self, dofs_idx_local=None, envs_idx=None, *, unsafe=False):
-        """
-        Get the entity's dofs' position.
-
-        Parameters
-        ----------
-        dofs_idx_local : None | array_like, optional
-            The indices of the dofs to get. If None, all dofs will be returned. Note that here this uses the local `q_idx`, not the scene-level one. Defaults to None.
-        envs_idx : None | array_like, optional
-            The indices of the environments. If None, all environments will be considered. Defaults to None.
-
-        Returns
-        -------
-        position : torch.Tensor, shape (n_dofs,) or (n_envs, n_dofs)
-            The entity's dofs' position.
-        """
-        dofs_idx = self._get_idx(dofs_idx_local, self.n_dofs, self._dof_start, unsafe=True)
-        return self._solver.get_dofs_position(dofs_idx, envs_idx, unsafe=unsafe)
-
-    @gs.assert_built
-    def get_dofs_kp(self, dofs_idx_local=None, envs_idx=None, *, unsafe=False):
+    def get_dofs_kp(self, dofs_idx_local=None, envs_idx=None):
         """
         Get the positional gain (kp) for the entity's dofs used by the PD controller.
 
@@ -2274,11 +2829,11 @@ class RigidEntity(Entity):
         kp : torch.Tensor, shape (n_dofs,) or (n_envs, n_dofs)
             The positional gain (kp) for the entity's dofs.
         """
-        dofs_idx = self._get_idx(dofs_idx_local, self.n_dofs, self._dof_start, unsafe=True)
-        return self._solver.get_dofs_kp(dofs_idx, envs_idx, unsafe=unsafe)
+        dofs_idx = self._get_global_idx(dofs_idx_local, self.n_dofs, self._dof_start, unsafe=True)
+        return self._solver.get_dofs_kp(dofs_idx, envs_idx)
 
     @gs.assert_built
-    def get_dofs_kv(self, dofs_idx_local=None, envs_idx=None, *, unsafe=False):
+    def get_dofs_kv(self, dofs_idx_local=None, envs_idx=None):
         """
         Get the velocity gain (kv) for the entity's dofs used by the PD controller.
 
@@ -2294,11 +2849,35 @@ class RigidEntity(Entity):
         kv : torch.Tensor, shape (n_dofs,) or (n_envs, n_dofs)
             The velocity gain (kv) for the entity's dofs.
         """
-        dofs_idx = self._get_idx(dofs_idx_local, self.n_dofs, self._dof_start, unsafe=True)
-        return self._solver.get_dofs_kv(dofs_idx, envs_idx, unsafe=unsafe)
+        dofs_idx = self._get_global_idx(dofs_idx_local, self.n_dofs, self._dof_start, unsafe=True)
+        return self._solver.get_dofs_kv(dofs_idx, envs_idx)
 
     @gs.assert_built
-    def get_dofs_force_range(self, dofs_idx_local=None, envs_idx=None, *, unsafe=False):
+    def get_dofs_act_gain(self, dofs_idx_local=None, envs_idx=None):
+        """
+        Get the actuator gain for the entity's dofs.
+
+        Returns
+        -------
+        act_gain : torch.Tensor, shape (n_dofs,) or (n_envs, n_dofs)
+        """
+        dofs_idx = self._get_global_idx(dofs_idx_local, self.n_dofs, self._dof_start, unsafe=True)
+        return self._solver.get_dofs_act_gain(dofs_idx, envs_idx)
+
+    @gs.assert_built
+    def get_dofs_act_bias(self, dofs_idx_local=None, envs_idx=None):
+        """
+        Get the actuator bias [constant, pos_coeff, vel_coeff] for the entity's dofs.
+
+        Returns
+        -------
+        bias0, bias1, bias2 : tuple of torch.Tensor
+        """
+        dofs_idx = self._get_global_idx(dofs_idx_local, self.n_dofs, self._dof_start, unsafe=True)
+        return self._solver.get_dofs_act_bias(dofs_idx, envs_idx)
+
+    @gs.assert_built
+    def get_dofs_force_range(self, dofs_idx_local=None, envs_idx=None):
         """
         Get the force range (min and max limits) for the entity's dofs.
 
@@ -2316,13 +2895,33 @@ class RigidEntity(Entity):
         upper_limit : torch.Tensor, shape (n_dofs,) or (n_envs, n_dofs)
             The upper limit of the force range for the entity's dofs.
         """
-        dofs_idx = self._get_idx(dofs_idx_local, self.n_dofs, self._dof_start, unsafe=True)
-        return self._solver.get_dofs_force_range(dofs_idx, envs_idx, unsafe=unsafe)
+        dofs_idx = self._get_global_idx(dofs_idx_local, self.n_dofs, self._dof_start, unsafe=True)
+        return self._solver.get_dofs_force_range(dofs_idx, envs_idx)
 
     @gs.assert_built
-    def get_dofs_limit(self, dofs_idx_local=None, envs_idx=None, *, unsafe=False):
+    def get_dofs_stiffness(self, dofs_idx_local=None, envs_idx=None):
+        dofs_idx = self._get_global_idx(dofs_idx_local, self.n_dofs, self._dof_start, unsafe=True)
+        return self._solver.get_dofs_stiffness(dofs_idx, envs_idx)
+
+    @gs.assert_built
+    def get_dofs_invweight(self, dofs_idx_local=None, envs_idx=None):
+        dofs_idx = self._get_global_idx(dofs_idx_local, self.n_dofs, self._dof_start, unsafe=True)
+        return self._solver.get_dofs_invweight(dofs_idx, envs_idx)
+
+    @gs.assert_built
+    def get_dofs_armature(self, dofs_idx_local=None, envs_idx=None):
+        dofs_idx = self._get_global_idx(dofs_idx_local, self.n_dofs, self._dof_start, unsafe=True)
+        return self._solver.get_dofs_armature(dofs_idx, envs_idx)
+
+    @gs.assert_built
+    def get_dofs_damping(self, dofs_idx_local=None, envs_idx=None):
+        dofs_idx = self._get_global_idx(dofs_idx_local, self.n_dofs, self._dof_start, unsafe=True)
+        return self._solver.get_dofs_damping(dofs_idx, envs_idx)
+
+    @gs.assert_built
+    def get_dofs_frictionloss(self, dofs_idx_local=None, envs_idx=None):
         """
-        Get the positional limits (min and max) for the entity's dofs.
+        Get the friction loss for the entity's dofs.
 
         Parameters
         ----------
@@ -2333,51 +2932,95 @@ class RigidEntity(Entity):
 
         Returns
         -------
-        lower_limit : torch.Tensor, shape (n_dofs,) or (n_envs, n_dofs)
-            The lower limit of the positional limits for the entity's dofs.
-        upper_limit : torch.Tensor, shape (n_dofs,) or (n_envs, n_dofs)
-            The upper limit of the positional limits for the entity's dofs.
+        frictionloss : torch.Tensor, shape (n_dofs,) or (n_envs, n_dofs)
+            The friction loss for the entity's dofs.
         """
-        dofs_idx = self._get_idx(dofs_idx_local, self.n_dofs, self._dof_start, unsafe=True)
-        return self._solver.get_dofs_limit(dofs_idx, envs_idx, unsafe=unsafe)
+        dofs_idx = self._get_global_idx(dofs_idx_local, self.n_dofs, self._dof_start, unsafe=True)
+        return self._solver.get_dofs_frictionloss(dofs_idx, envs_idx)
+
+    # ------------------------------------------------------------------------------------
+    # -------------------------------- physics queries -----------------------------------
+    # ------------------------------------------------------------------------------------
 
     @gs.assert_built
-    def get_dofs_stiffness(self, dofs_idx_local=None, envs_idx=None, *, unsafe=False):
-        dofs_idx = self._get_idx(dofs_idx_local, self.n_dofs, self._dof_start, unsafe=True)
-        return self._solver.get_dofs_stiffness(dofs_idx, envs_idx, unsafe=unsafe)
+    def get_mass_mat(self, envs_idx=None, decompose=False):
+        """Return the joint-space mass matrix of the dofs of the entity at the current configuration, armature included.
 
-    @gs.assert_built
-    def get_dofs_invweight(self, dofs_idx_local=None, envs_idx=None, *, unsafe=False):
-        dofs_idx = self._get_idx(dofs_idx_local, self.n_dofs, self._dof_start, unsafe=True)
-        return self._solver.get_dofs_invweight(dofs_idx, envs_idx, unsafe=unsafe)
-
-    @gs.assert_built
-    def get_dofs_armature(self, dofs_idx_local=None, envs_idx=None, *, unsafe=False):
-        dofs_idx = self._get_idx(dofs_idx_local, self.n_dofs, self._dof_start, unsafe=True)
-        return self._solver.get_dofs_armature(dofs_idx, envs_idx, unsafe=unsafe)
-
-    @gs.assert_built
-    def get_dofs_damping(self, dofs_idx_local=None, envs_idx=None, *, unsafe=False):
-        dofs_idx = self._get_idx(dofs_idx_local, self.n_dofs, self._dof_start, unsafe=True)
-        return self._solver.get_dofs_damping(dofs_idx, envs_idx, unsafe=unsafe)
-
-    @gs.assert_built
-    def get_mass_mat(self, envs_idx=None, decompose=False, *, unsafe=False):
-        dofs_idx = self._get_idx(None, self.n_dofs, self._dof_start, unsafe=True)
-        return self._solver.get_mass_mat(dofs_idx, envs_idx, decompose, unsafe=unsafe)
-
-    @gs.assert_built
-    def zero_all_dofs_velocity(self, envs_idx=None, *, unsafe=False):
-        """
-        Zero the velocity of all the entity's dofs.
+        See 'RigidSolver.get_mass_mat'.
 
         Parameters
         ----------
         envs_idx : None | array_like, optional
             The indices of the environments. If None, all environments will be considered. Defaults to None.
+        decompose : bool, optional
+            Whether to return the lower-triangular factor and the inverse of the diagonal of its LDL^T decomposition
+            instead. Defaults to False.
+
+        Returns
+        -------
+        mass_mat : torch.Tensor | tuple[torch.Tensor, torch.Tensor]
+            The mass matrix, or the lower-triangular factor and the inverse of the diagonal of its decomposition.
         """
-        dofs_idx_local = torch.arange(self.n_dofs, dtype=gs.tc_int, device=gs.device)
-        self.set_dofs_velocity(None, dofs_idx_local, envs_idx, unsafe=unsafe)
+        dofs_idx = self._get_global_idx(None, self.n_dofs, self._dof_start, unsafe=True)
+        return self._solver.get_mass_mat(dofs_idx, envs_idx, decompose)
+
+    @gs.assert_built
+    def get_kinetic_energy(self, envs_idx=None) -> torch.Tensor:
+        """Get the total kinetic energy of the entity in Joules [J] (translational + rotational).
+
+        Summed over the entity's links, each contributing ``0.5 * V^T * I * V`` for its spatial velocity ``V`` and
+        spatial inertia ``I`` about the center of mass (COM) of its kinematic tree, plus the motor armature
+        contribution ``0.5 * sum_d(armature_d * dq_d^2)`` of its DOFs.
+
+        Parameters
+        ----------
+        envs_idx : None | array_like, optional
+            The indices of the environments. If None, all environments will be considered. Defaults to None.
+
+        Returns
+        -------
+        kinetic_energy : torch.Tensor, shape () or (n_envs,)
+        """
+        links_idx = self._get_global_idx(None, self.n_links, self._link_start, unsafe=True)
+        dofs_idx = self._get_global_idx(None, self.n_dofs, self._dof_start, unsafe=True)
+        return self._solver.get_kinetic_energy(links_idx, dofs_idx, envs_idx)
+
+    @gs.assert_built
+    def get_potential_energy(self, envs_idx=None) -> torch.Tensor:
+        """Get the total potential energy of the entity in Joules [J] (gravitational + joint springs).
+
+        Gravity contributes ``-sum_i(m_i * g^T * p_i)`` over the links of the entity free to move, where ``p_i`` is the
+        center-of-mass position of link *i* and ``g`` is the gravity vector obtained from the solver. Its joint springs
+        contribute ``0.5 * sum_d(stiffness_d * (q_d - q0_d)^2)``, the elastic energy stored by holding each DOF away
+        from its neutral position.
+
+        Parameters
+        ----------
+        envs_idx : None | array_like, optional
+            The indices of the environments. If None, all environments will be considered. Defaults to None.
+
+        Returns
+        -------
+        potential_energy : torch.Tensor, shape () or (n_envs,)
+        """
+        links_idx = self._get_global_idx(None, self.n_links, self._link_start, unsafe=True)
+        dofs_idx = self._get_global_idx(None, self.n_dofs, self._dof_start, unsafe=True)
+        return self._solver.get_potential_energy(links_idx, dofs_idx, envs_idx)
+
+    @gs.assert_built
+    def get_total_energy(self, envs_idx=None) -> torch.Tensor:
+        """Get the total mechanical energy of the entity in Joules [J] (kinetic + potential).
+
+        Parameters
+        ----------
+        envs_idx : None | array_like, optional
+            The indices of the environments. If None, all environments will be considered. Defaults to None.
+
+        Returns
+        -------
+        total_energy : torch.Tensor, shape () or (n_envs,)
+        """
+        return self.get_kinetic_energy(envs_idx=envs_idx) + self.get_potential_energy(envs_idx=envs_idx)
 
     @gs.assert_built
     def detect_collision(self, env_idx=0):
@@ -2396,15 +3039,12 @@ class RigidEntity(Entity):
 
         all_collision_pairs = self._solver.detect_collision(env_idx)
         collision_pairs = all_collision_pairs[
-            np.logical_and(
-                all_collision_pairs >= self.geom_start,
-                all_collision_pairs < self.geom_end,
-            ).any(axis=1)
+            np.logical_and(all_collision_pairs >= self.geom_start, all_collision_pairs < self.geom_end).any(axis=1)
         ]
         return collision_pairs
 
     @gs.assert_built
-    def get_contacts(self, with_entity=None, exclude_self_contact=False):
+    def get_contacts(self, with_entity=None, exclude_self_contact=False, is_padded=False, envs_idx=None):
         """
         Returns contact information computed during the most recent `scene.step()`.
         If `with_entity` is provided, only returns contact information involving the caller and the specified entity.
@@ -2414,21 +3054,21 @@ class RigidEntity(Entity):
         The returned dict contains the following keys (a contact pair consists of two geoms: A and B):
 
         - 'geom_a'     : The global geom index of geom A in the contact pair.
-                        (actual geom object can be obtained by scene.rigid_solver.geoms[geom_a])
         - 'geom_b'     : The global geom index of geom B in the contact pair.
-                        (actual geom object can be obtained by scene.rigid_solver.geoms[geom_b])
         - 'link_a'     : The global link index of link A (that contains geom A) in the contact pair.
-                        (actual link object can be obtained by scene.rigid_solver.links[link_a])
         - 'link_b'     : The global link index of link B (that contains geom B) in the contact pair.
-                        (actual link object can be obtained by scene.rigid_solver.links[link_b])
         - 'position'   : The contact position in world frame.
         - 'force_a'    : The contact force applied to geom A.
         - 'force_b'    : The contact force applied to geom B.
+        - 'torque_a'   : The contact torque from torsional and rolling friction applied to geom A
+                         (present when torsional friction is enabled).
+        - 'torque_b'   : The contact torque from torsional and rolling friction applied to geom B
+                         (present when torsional friction is enabled).
         - 'valid_mask' : A boolean mask indicating whether the contact information is valid.
                         (Only when scene is parallelized)
 
-        The shape of each entry is (n_envs, n_contacts, ...) for scene with parallel envs
-                               and (n_contacts, ...) for non-parallelized scene.
+        The shape of each entry is (n_envs, n_contacts, ...) for scene with parallel envs, n_envs being the number of
+        environments read, and (n_contacts, ...) for non-parallelized scene.
 
         Parameters
         ----------
@@ -2436,13 +3076,32 @@ class RigidEntity(Entity):
             The entity to check contact with. Defaults to None.
         exclude_self_contact: bool
             Exclude the self collision from the returning contacts. Defaults to False.
+        is_padded: bool
+            Return tensors padded to a fixed capacity along the contact axis instead of trimmed to the live
+            contact count, with 'valid_mask' flagging the real contacts. This avoids a per-step device-to-host
+            synchronization; the values are otherwise identical on every backend. Defaults to False.
+        envs_idx : None | array_like, optional
+            The environments to read, all of them if None. The contacts of the other environments may be stale.
+            Defaults to None.
 
         Returns
         -------
-        contact_info : dict
-            The contact information.
+        contact_info : dict | None
+            The contact information. None after a change of the configuration or of the model in one of the
+            environments read, a dynamic constraint added or removed included, until the next step or detection, which
+            finds the contacts anew. 'force_a' and 'force_b' are None after any other change or a detection, until the
+            next step.
         """
-        contacts_info = self._solver.collider.get_contacts(as_tensor=True, to_torch=True)
+        # The masking of the trimmed contacts of a scene without parallel environments makes new tensors
+        is_passed_through = self._solver.n_envs > 0 or is_padded
+        contact_data = self._solver.collider.get_contacts(
+            as_tensor=True, to_torch=True, is_padded=is_padded, envs_idx=envs_idx, copy=is_passed_through
+        )
+        if contact_data is None:
+            return None
+        n_contacts = contact_data["n_contacts"] if is_padded else None
+        if is_padded:
+            del contact_data["n_contacts"]
 
         logical_operation = torch.logical_xor if exclude_self_contact else torch.logical_or
         if with_entity is not None and self.idx == with_entity.idx:
@@ -2451,56 +3110,65 @@ class RigidEntity(Entity):
             logical_operation = torch.logical_and
 
         valid_mask = logical_operation(
-            torch.logical_and(
-                contacts_info["geom_a"] >= self.geom_start,
-                contacts_info["geom_a"] < self.geom_end,
-            ),
-            torch.logical_and(
-                contacts_info["geom_b"] >= self.geom_start,
-                contacts_info["geom_b"] < self.geom_end,
-            ),
+            torch.logical_and(contact_data["geom_a"] >= self.geom_start, contact_data["geom_a"] < self.geom_end),
+            torch.logical_and(contact_data["geom_b"] >= self.geom_start, contact_data["geom_b"] < self.geom_end),
         )
         if with_entity is not None and self.idx != with_entity.idx:
             valid_mask = torch.logical_and(
                 valid_mask,
                 torch.logical_or(
                     torch.logical_and(
-                        contacts_info["geom_a"] >= with_entity.geom_start,
-                        contacts_info["geom_a"] < with_entity.geom_end,
+                        contact_data["geom_a"] >= with_entity.geom_start, contact_data["geom_a"] < with_entity.geom_end
                     ),
                     torch.logical_and(
-                        contacts_info["geom_b"] >= with_entity.geom_start,
-                        contacts_info["geom_b"] < with_entity.geom_end,
+                        contact_data["geom_b"] >= with_entity.geom_start, contact_data["geom_b"] < with_entity.geom_end
                     ),
                 ),
             )
 
-        if self._solver.n_envs == 0:
-            contacts_info = {key: value[valid_mask] for key, value in contacts_info.items()}
+        if n_contacts is not None:
+            slots = torch.arange(valid_mask.shape[-1], device=valid_mask.device)
+            if self._solver.n_envs == 0:
+                valid_mask = torch.logical_and(valid_mask, slots < n_contacts.reshape(()))
+            else:
+                valid_mask = torch.logical_and(valid_mask, slots[None, :] < n_contacts[:, None])
+
+        force = contact_data.pop("force")
+        has_torque = "torque" in contact_data
+        torque = contact_data.pop("torque", None)
+        if self._solver.n_envs == 0 and not is_padded:
+            contact_data = {key: value[valid_mask] for key, value in contact_data.items()}
+            force = None if force is None else force[valid_mask]
+            torque = None if torque is None else torque[valid_mask]
         else:
-            contacts_info["valid_mask"] = valid_mask
+            contact_data["valid_mask"] = valid_mask
+        contact_data["force_a"] = None if force is None else -force
+        contact_data["force_b"] = None if force is None else +force
+        if has_torque:
+            contact_data["torque_a"] = None if torque is None else -torque
+            contact_data["torque_b"] = None if torque is None else +torque
 
-        contacts_info["force_a"] = -contacts_info["force"]
-        contacts_info["force_b"] = +contacts_info["force"]
-        del contacts_info["force"]
+        return contact_data
 
-        return contacts_info
-
-    def get_links_net_contact_force(self, envs_idx=None, *, unsafe=False):
+    def get_links_net_contact_force(self, envs_idx=None):
         """
         Returns net force applied on each links due to direct external contacts.
 
         Returns
         -------
-        entity_links_force : torch.Tensor, shape (n_links, 3) or (n_envs, n_links, 3)
+        entity_links_force : torch.Tensor | None, shape (n_links, 3) or (n_envs, n_links, 3)
             The net force applied on each links due to direct external contacts.
+            None after a change of the state or of the model in one of the environments read, until the next step
+            computes it anew.
         """
-        tensor = ti_field_to_torch(
-            self._solver.links_state.contact_force, envs_idx, slice(self.link_start, self.link_end), transpose=True
-        )
-        return tensor.squeeze(0) if self._solver.n_envs == 0 else tensor
+        links_idx = self._get_global_idx(None, self.n_links, self._link_start, unsafe=True)
+        return self._solver.get_links_net_contact_force(links_idx, envs_idx)
 
-    def set_friction_ratio(self, friction_ratio, links_idx_local=None, envs_idx=None, *, unsafe=False):
+    # ------------------------------------------------------------------------------------
+    # ----------------------------------- friction ---------------------------------------
+    # ------------------------------------------------------------------------------------
+
+    def set_friction_ratio(self, friction_ratio, links_idx_local=None, envs_idx=None):
         """
         Set the friction ratio of the geoms of the specified links.
 
@@ -2513,29 +3181,28 @@ class RigidEntity(Entity):
         envs_idx : None | array_like, optional
             The indices of the environments. If None, all environments will be considered. Defaults to None.
         """
-        links_idx_local = self._get_idx(links_idx_local, self.n_links, 0, unsafe=unsafe)
+        links_idx_local = self._get_global_idx(links_idx_local, self.n_links, 0, unsafe=True)
 
         links_n_geoms = torch.tensor(
             [self._links[i_l].n_geoms for i_l in links_idx_local], dtype=gs.tc_int, device=gs.device
         )
         links_friction_ratio = torch.as_tensor(friction_ratio, dtype=gs.tc_float, device=gs.device)
         geoms_friction_ratio = torch.repeat_interleave(links_friction_ratio, links_n_geoms, dim=-1)
-        geoms_idx = torch.tensor(
-            [i_g for i_l in links_idx_local for i_g in range(self._links[i_l].geom_start, self._links[i_l].geom_end)],
-            dtype=gs.tc_int,
-            device=gs.device,
-        )
+        geoms_idx = [
+            i_g for i_l in links_idx_local for i_g in range(self._links[i_l].geom_start, self._links[i_l].geom_end)
+        ]
 
-        self._solver.set_geoms_friction_ratio(geoms_friction_ratio, geoms_idx, envs_idx, unsafe=unsafe)
+        self._solver.set_geoms_friction_ratio(geoms_friction_ratio, geoms_idx, envs_idx)
 
+    @gs.assert_built
     def set_friction(self, friction):
         """
-        Set the friction coefficient of all the links (and in turn, geometries) of the rigid entity.
+        Set the sliding friction coefficient of all geometries of the rigid entity.
 
         Note
         ----
         The friction coefficient associated with a pair of geometries in contact is defined as the maximum between
-        their respective values, so one must be careful the set the friction coefficient properly for both of them.
+        their respective values, so one must be careful to set the friction coefficient properly for both of them.
 
         Warning
         -------
@@ -2543,86 +3210,163 @@ class RigidEntity(Entity):
 
         Parameters
         ----------
-        friction : float
+        friction : float | torch.Tensor
             The friction coefficient to set.
         """
+        self._solver.set_geoms_friction(friction, slice(self.geom_start, self.geom_end))
 
-        if friction < 1e-2 or friction > 5.0:
-            gs.raise_exception("`friction` must be in the range [1e-2, 5.0] for simulation stability.")
-
-        for link in self._links:
-            link.set_friction(friction)
-
-    def set_mass_shift(self, mass_shift, links_idx_local=None, envs_idx=None, *, unsafe=False):
+    @gs.assert_built
+    def set_friction_torsional(self, friction_torsional):
         """
-        Set the mass shift of specified links.
+        Set the torsional friction coefficient of all geometries of the rigid entity.
+
+        Note
+        ----
+        The torsional friction coefficient associated with a pair of geometries in contact is defined as the maximum
+        between their respective values (see 'gs.materials.Rigid'). Only effective when torsional friction is enabled
+        at the scene level (see 'RigidOptions.enable_torsional_friction').
 
         Parameters
         ----------
-        mass : torch.Tensor, shape (n_envs, n_links)
-            The mass shift
-        links_idx_local : array_like
-            The indices of the links to set mass shift.
+        friction_torsional : float | torch.Tensor
+            The torsional friction coefficient to set.
+        """
+        self._solver.set_geoms_friction_torsional(friction_torsional, slice(self.geom_start, self.geom_end))
+
+    @gs.assert_built
+    def set_friction_rolling(self, friction_rolling):
+        """
+        Set the rolling friction coefficient of all geometries of the rigid entity.
+
+        Note
+        ----
+        The rolling friction coefficient associated with a pair of geometries in contact is defined as the maximum
+        between their respective values (see 'gs.materials.Rigid'). Only effective when rolling friction is enabled
+        at the scene level (see 'RigidOptions.enable_rolling_friction').
+
+        Parameters
+        ----------
+        friction_rolling : float | torch.Tensor
+            The rolling friction coefficient to set.
+        """
+        self._solver.set_geoms_friction_rolling(friction_rolling, slice(self.geom_start, self.geom_end))
+
+    # ------------------------------------------------------------------------------------
+    # --------------------------------- mass / inertia -----------------------------------
+    # ------------------------------------------------------------------------------------
+
+    @gs.assert_built
+    def set_links_mass(self, mass, links_idx_local=None, envs_idx=None):
+        """
+        Set the mass of the given links, in kg.
+
+        The inertia of a link is left unchanged. Use `set_links_inertia` to change it too, or `set_mass` to set the
+        total mass of the entity, which keeps the ratios between the masses of its links and scales their inertia along
+        with them.
+
+        Parameters
+        ----------
+        mass : array_like, shape (n_links,) or (n_envs, n_links)
+            The mass of each link, in kg. Per-environment values require `RigidOptions.batch_links_info=True`.
+        links_idx_local : None | array_like, optional
+            The indices of the links. If None, all links are considered. Defaults to None.
         envs_idx : None | array_like, optional
             The indices of the environments. If None, all environments will be considered. Defaults to None.
         """
-        links_idx = self._get_idx(links_idx_local, self.n_links, self._link_start, unsafe=True)
-        self._solver.set_links_mass_shift(mass_shift, links_idx, envs_idx, unsafe=unsafe)
+        links_idx = self._get_global_idx(links_idx_local, self.n_links, self._link_start, unsafe=True)
+        self._solver.set_links_mass(mass, links_idx, envs_idx)
 
-    def set_COM_shift(self, com_shift, links_idx_local=None, envs_idx=None, *, unsafe=False):
+    @gs.assert_built
+    def set_links_invweight(self, invweight, links_idx_local=None, envs_idx=None):
         """
-        Set the center of mass (COM) shift of specified links.
+        Removed: Genesis computes the inverse weights of a link from its mass, its center of mass, its inertia and
+        the armature of the degrees of freedom above it, so write one of those instead.
+        """
+        raise DeprecationError("This method has been removed because links invweights are supposed to be a by-product.")
+
+    @gs.assert_built
+    def set_links_COM(self, com, links_idx_local=None, envs_idx=None):
+        """
+        Set the center of mass (COM) of the given links, as an offset in their local frame.
 
         Parameters
         ----------
-        com : torch.Tensor, shape (n_envs, n_links, 3)
-            The COM shift
-        links_idx_local : array_like
-            The indices of the links to set COM shift.
+        com : array_like, shape (n_links, 3) or (n_envs, n_links, 3)
+            The center of mass of each link. Per-environment values require `RigidOptions.batch_links_info=True`.
+        links_idx_local : None | array_like, optional
+            The indices of the links. If None, all links are considered. Defaults to None.
         envs_idx : None | array_like, optional
             The indices of the environments. If None, all environments will be considered. Defaults to None.
         """
-        links_idx = self._get_idx(links_idx_local, self.n_links, self._link_start, unsafe=True)
-        self._solver.set_links_COM_shift(com_shift, links_idx, envs_idx, unsafe=unsafe)
+        links_idx = self._get_global_idx(links_idx_local, self.n_links, self._link_start, unsafe=True)
+        self._solver.set_links_COM(com, links_idx, envs_idx)
 
     @gs.assert_built
-    def set_links_inertial_mass(self, inertial_mass, links_idx_local=None, envs_idx=None, *, unsafe=False):
-        links_idx = self._get_idx(links_idx_local, self.n_links, self._link_start, unsafe=True)
-        self._solver.set_links_inertial_mass(inertial_mass, links_idx, envs_idx, unsafe=unsafe)
-
-    @gs.assert_built
-    def set_links_invweight(self, invweight, links_idx_local=None, envs_idx=None, *, unsafe=False):
-        links_idx = self._get_idx(links_idx_local, self.n_links, self._link_start, unsafe=True)
-        self._solver.set_links_invweight(invweight, links_idx, envs_idx, unsafe=unsafe)
-
-    @gs.assert_built
-    def set_mass(self, mass):
+    def set_links_inertia(self, inertia, links_idx_local=None, envs_idx=None):
         """
-        Set the mass of the entity.
+        Set the inertia matrix of the given links, expressed in their inertial frame.
 
         Parameters
         ----------
-        mass : float
-            The mass to set.
+        inertia : array_like, shape (n_links, 3, 3) or (n_envs, n_links, 3, 3)
+            The inertia matrix of each link, which must be symmetric positive definite. Per-environment values require
+            `RigidOptions.batch_links_info=True`.
+        links_idx_local : None | array_like, optional
+            The indices of the links. If None, all links are considered. Defaults to None.
+        envs_idx : None | array_like, optional
+            The indices of the environments. If None, all environments will be considered. Defaults to None.
         """
-        ratio = float(mass) / self.get_mass()
-        for link in self.links:
-            link.set_mass(link.get_mass() * ratio)
+        links_idx = self._get_global_idx(links_idx_local, self.n_links, self._link_start, unsafe=True)
+        self._solver.set_links_inertia(inertia, links_idx, envs_idx)
 
     @gs.assert_built
-    def get_mass(self):
+    def set_mass(self, mass, envs_idx=None):
         """
-        Get the total mass of the entity in kg.
+        Set the total mass of the entity, in kg, keeping the ratios between the masses of its links.
+
+        The inertia of each link is scaled by the same factor as its mass, exactly how a body of the same shape made
+        heavier would behave. `RigidLink.set_mass` sets the mass of a single link and leaves its inertia unchanged.
+
+        An entity whose links are all fixed to the world moves no mass, so setting its total mass is ill-defined and
+        raises.
+
+        Parameters
+        ----------
+        mass : float | array_like, shape (n_envs,)
+            The mass to set. Per-environment values require `RigidOptions.batch_links_info=True`.
+        envs_idx : None | array_like, optional
+            The indices of the environments. If None, all environments will be considered. Defaults to None.
+        """
+        # The mass of an entity is the mass it moves, so a link fixed to the world takes no part in the total nor in
+        # the fractions.
+        links_idx = [link.idx for link in self.links if not link.is_fixed]
+        links_mass = self._solver.get_links_mass(links_idx, envs_idx)
+        mass_entity = links_mass.sum(dim=-1, keepdim=True)
+        dim_names = ("envs_idx", "") if self._solver.is_links_info_batched else ("",)
+        mass_target = broadcast_tensor(mass, gs.tc_float, mass_entity.shape, dim_names)
+        # A body brought to a mass behaves as one built at it, so the inertia of every link grows with its share.
+        self._solver.set_links_mass(links_mass * mass_target / mass_entity, links_idx, envs_idx, scale_inertia=True)
+
+    @gs.assert_built
+    def get_mass(self, envs_idx=None):
+        """
+        Get the total mass of the entity, in kg.
+
+        Sums the links that are not fixed to the world, a fixed link never being accelerated, causing its mass to be
+        ill-defined as it is indistinguishable from the world itself.
+
+        Parameters
+        ----------
+        envs_idx : None | array_like, optional
+            The indices of the environments. If None, all environments are returned. Defaults to None.
 
         Returns
         -------
-        mass : float
+        mass : torch.Tensor, shape (n_envs,) or scalar
             The total mass of the entity in kg.
         """
-        mass = 0.0
-        for link in self.links:
-            mass += link.get_mass()
-        return mass
+        links_idx = [link.idx for link in self.links if not link.is_fixed]
+        return self._solver.get_links_mass(links_idx, envs_idx).sum(dim=-1)
 
     # ------------------------------------------------------------------------------------
     # ----------------------------------- properties -------------------------------------
@@ -2634,45 +3378,9 @@ class RigidEntity(Entity):
         return self._visualize_contact
 
     @property
-    def init_qpos(self):
-        """The initial qpos of the entity."""
-        if self.joints:
-            return np.concatenate([joint.init_qpos for joint in self.joints])
-        return np.array([])
-
-    @property
-    def n_qs(self):
-        """The number of `q` (generalized coordinates) of the entity."""
-        if self._is_built:
-            return self._n_qs
-        return sum(joint.n_qs for joint in self.joints)
-
-    @property
-    def n_links(self):
-        """The number of `RigidLink` in the entity."""
-        return len(self._links)
-
-    @property
-    def n_joints(self):
-        """The number of `RigidJoint` in the entity."""
-        return sum(map(len, self._joints))
-
-    @property
-    def n_dofs(self):
-        """The number of degrees of freedom (DOFs) of the entity."""
-        if self._is_built:
-            return self._n_dofs
-        return sum(joint.n_dofs for joint in self.joints)
-
-    @property
-    def n_geoms(self):
-        """The number of `RigidGeom` in the entity."""
-        return sum(link.n_geoms for link in self._links)
-
-    @property
-    def n_cells(self):
-        """The number of sdf cells in the entity."""
-        return sum(link.n_cells for link in self._links)
+    def n_geoms(self) -> int:
+        """The number of collision geom `RigidGeom` in the entity."""
+        return len(self._geoms)
 
     @property
     def n_verts(self):
@@ -2690,21 +3398,6 @@ class RigidEntity(Entity):
         return sum(link.n_edges for link in self._links)
 
     @property
-    def n_vgeoms(self):
-        """The number of vgeoms (visual geoms - `RigidVisGeom`) in the entity."""
-        return sum(link.n_vgeoms for link in self._links)
-
-    @property
-    def n_vverts(self):
-        """The number of vverts (visual vertices, from vgeoms) in the entity."""
-        return sum([link.n_vverts for link in self._links])
-
-    @property
-    def n_vfaces(self):
-        """The number of vfaces (visual faces, from vgeoms) in the entity."""
-        return sum([link.n_vfaces for link in self._links])
-
-    @property
     def geom_start(self):
         """The index of the entity's first RigidGeom in the scene."""
         return self._geom_start
@@ -2715,54 +3408,9 @@ class RigidEntity(Entity):
         return self._geom_start + self.n_geoms
 
     @property
-    def cell_start(self):
-        """The start index the entity's sdf cells in the scene."""
-        return self._cell_start
-
-    @property
-    def cell_end(self):
-        """The end index the entity's sdf cells in the scene *plus one*."""
-        return self._cell_start + self.n_cells
-
-    @property
-    def base_link_idx(self):
-        """The index of the entity's base link in the scene."""
-        return self._link_start
-
-    @property
     def gravity_compensation(self):
         """Apply a force to compensate gravity. A value of 1 will make a zero-gravity behavior. Default to 0"""
         return self.material.gravity_compensation
-
-    @property
-    def link_start(self):
-        """The index of the entity's first RigidLink in the scene."""
-        return self._link_start
-
-    @property
-    def link_end(self):
-        """The index of the entity's last RigidLink in the scene *plus one*."""
-        return self._link_start + self.n_links
-
-    @property
-    def joint_start(self):
-        """The index of the entity's first RigidJoint in the scene."""
-        return self._joint_start
-
-    @property
-    def joint_end(self):
-        """The index of the entity's last RigidJoint in the scene *plus one*."""
-        return self._joint_start + self.n_joints
-
-    @property
-    def dof_start(self):
-        """The index of the entity's first degree of freedom (DOF) in the scene."""
-        return self._dof_start
-
-    @property
-    def dof_end(self):
-        """The index of the entity's last degree of freedom (DOF) in the scene *plus one*."""
-        return self._dof_start + self.n_dofs
 
     @property
     def vert_start(self):
@@ -2770,19 +3418,9 @@ class RigidEntity(Entity):
         return self._vert_start
 
     @property
-    def vvert_start(self):
-        """The index of the entity's first `vvert` (visual vertex) in the scene."""
-        return self._vvert_start
-
-    @property
     def face_start(self):
         """The index of the entity's first `face` (collision face) in the scene."""
         return self._face_start
-
-    @property
-    def vface_start(self):
-        """The index of the entity's first `vface` (visual face) in the scene."""
-        return self._vface_start
 
     @property
     def edge_start(self):
@@ -2790,61 +3428,9 @@ class RigidEntity(Entity):
         return self._edge_start
 
     @property
-    def q_start(self):
-        """The index of the entity's first `q` (generalized coordinates) in the scene."""
-        return self._q_start
-
-    @property
-    def q_end(self):
-        """The index of the entity's last `q` (generalized coordinates) in the scene *plus one*."""
-        return self._q_start + self.n_qs
-
-    @property
-    def geoms(self) -> list[RigidGeom]:
-        """The list of collision geoms (`RigidGeom`) in the entity."""
-        if self.is_built:
-            return self._geoms
-        else:
-            geoms = gs.List()
-            for link in self._links:
-                geoms += link.geoms
-            return geoms
-
-    @property
-    def vgeoms(self):
-        """The list of visual geoms (`RigidVisGeom`) in the entity."""
-        if self.is_built:
-            return self._vgeoms
-        else:
-            vgeoms = gs.List()
-            for link in self._links:
-                vgeoms += link.vgeoms
-            return vgeoms
-
-    @property
-    def links(self) -> list[RigidLink]:
-        """The list of links (`RigidLink`) in the entity."""
-        return self._links
-
-    @property
-    def joints(self):
-        """The list of joints (`RigidJoint`) in the entity."""
-        return tuple(chain.from_iterable(self._joints))
-
-    @property
-    def joints_by_links(self):
-        """The list of joints (`RigidJoint`) in the entity grouped by parent links."""
-        return self._joints
-
-    @property
-    def base_link(self):
-        """The base link of the entity"""
-        return self._links[0]
-
-    @property
-    def base_joint(self):
-        """The base joint of the entity"""
-        return self._joints[0][0]
+    def geoms(self) -> gs.List[RigidGeom]:
+        """The list of collision geoms (`RigidGeom`) in the entity, as a copy."""
+        return gs.List(self._geoms)
 
     @property
     def n_equalities(self):
@@ -2862,14 +3448,13 @@ class RigidEntity(Entity):
         return self._equality_start + self.n_equalities
 
     @property
-    def equalities(self):
-        """The list of equality constraints (`RigidEquality`) in the entity."""
-        return self._equalities
+    def equalities(self) -> gs.List[RigidEquality]:
+        """The list of equality constraints (`RigidEquality`) in the entity, as a copy."""
+        return gs.List(self._equalities)
 
     @property
     def is_free(self) -> bool:
-        """Whether the entity is free to move."""
-        return self._is_free
+        raise DeprecationError("This property has been removed.")
 
     @property
     def is_local_collision_mask(self):

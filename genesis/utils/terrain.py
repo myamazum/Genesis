@@ -1,16 +1,20 @@
-import os
 import math
-import pickle
+import os
+from pathlib import Path
+
+import numpy as np
 
 import fast_simplification
-import numpy as np
 import trimesh
 
 import genesis as gs
 from genesis.ext.isaacgym import terrain_utils as isaacgym_terrain_utils
 from genesis.options.morphs import Terrain
 
-from .misc import get_assets_dir
+from . import serialization
+from .cache import get_gnd_path
+from .mesh import Y_UP_TRANSFORM, load_trimesh
+from .misc import tensor_to_array
 
 
 def parse_terrain(morph: Terrain, surface):
@@ -30,149 +34,154 @@ def parse_terrain(morph: Terrain, surface):
 
     Returns
     --------------------------
-    vmesh        : Mesh
+    vmesh        : Mesh | None, None when the morph disables visualization
     mesh         : Mesh
     height_field : np.ndarray
     """
 
-    if morph.from_stored is not None:
-        terrain_dir = os.path.join(os.path.join(get_assets_dir(), f"terrain/{morph.name}"), morph.from_stored)
-        os.makedirs(terrain_dir, exist_ok=True)
-
-        tmesh = trimesh.load(os.path.join(terrain_dir, "tmesh.stl"))
-        sdf_tmesh = trimesh.load(os.path.join(terrain_dir, "sdf_tmesh.stl"))
-        with open(os.path.join(terrain_dir, "info.pkl"), "rb") as f:
-            info = pickle.load(f)
-            morph.horizontal_scale = info["horizontal_scale"]
-            morph.vertical_scale = info["vertical_scale"]
-            heightfield = info["height_field"]
-    else:
-        if morph.height_field is not None:
-            heightfield = morph.height_field
-        else:
-            subterrain_rows = int(morph.subterrain_size[0] / morph.horizontal_scale)
-            subterrain_cols = int(morph.subterrain_size[1] / morph.horizontal_scale)
-            heightfield = np.zeros(
-                np.array(morph.n_subterrains) * np.array([subterrain_rows, subterrain_cols]), dtype=gs.np_float
+    gnd_file_path = None
+    if morph.name is not None:
+        gnd_file_path = Path(
+            get_gnd_path(
+                morph.name,
+                morph.subterrain_types,
+                morph.subterrain_size,
+                morph.horizontal_scale,
+                morph.vertical_scale,
+                morph.n_subterrains,
+                morph.subterrain_parameters,
             )
-
-            for i in range(morph.n_subterrains[0]):
-                for j in range(morph.n_subterrains[1]):
-                    subterrain_type = morph.subterrain_types[i][j]
-                    params = morph.subterrain_params[subterrain_type]
-
-                    new_subterrain = isaacgym_terrain_utils.SubTerrain(
-                        width=subterrain_rows,
-                        length=subterrain_cols,
-                        vertical_scale=morph.vertical_scale,
-                        horizontal_scale=morph.horizontal_scale,
-                    )
-                    if not morph.randomize:
-                        saved_state = np.random.get_state()
-                        np.random.seed(0)
-                    if subterrain_type == "flat_terrain":
-                        subterrain_height_field = np.zeros((subterrain_rows, subterrain_cols), dtype=gs.np_float)
-
-                    elif subterrain_type == "fractal_terrain":
-                        subterrain_height_field = fractal_terrain(
-                            new_subterrain,
-                            levels=params.get("levels", 8),
-                            scale=params.get("scale", 5.0),
-                        ).height_field_raw
-
-                    elif subterrain_type == "random_uniform_terrain":
-                        subterrain_height_field = isaacgym_terrain_utils.random_uniform_terrain(
-                            new_subterrain,
-                            min_height=params.get("min_height", -0.1),
-                            max_height=params.get("max_height", 0.1),
-                            step=params.get("step", 0.1),
-                            downsampled_scale=params.get("downsampled_scale", 0.5),
-                        ).height_field_raw
-
-                    elif subterrain_type == "sloped_terrain":
-                        subterrain_height_field = isaacgym_terrain_utils.sloped_terrain(
-                            new_subterrain,
-                            slope=params.get("slope", -0.5),
-                        ).height_field_raw
-
-                    elif subterrain_type == "pyramid_sloped_terrain":
-                        subterrain_height_field = isaacgym_terrain_utils.pyramid_sloped_terrain(
-                            new_subterrain,
-                            slope=params.get("slope", -0.1),
-                        ).height_field_raw
-
-                    elif subterrain_type == "discrete_obstacles_terrain":
-                        subterrain_height_field = isaacgym_terrain_utils.discrete_obstacles_terrain(
-                            new_subterrain,
-                            max_height=params.get("max_height", 0.05),
-                            min_size=params.get("min_size", 1.0),
-                            max_size=params.get("max_size", 5.0),
-                            num_rects=params.get("num_rects", 20),
-                        ).height_field_raw
-
-                    elif subterrain_type == "wave_terrain":
-                        subterrain_height_field = isaacgym_terrain_utils.wave_terrain(
-                            new_subterrain,
-                            num_waves=params.get("num_waves", 2.0),
-                            amplitude=params.get("amplitude", 0.1),
-                        ).height_field_raw
-
-                    elif subterrain_type == "stairs_terrain":
-                        subterrain_height_field = isaacgym_terrain_utils.stairs_terrain(
-                            new_subterrain,
-                            step_width=params.get("step_width", 0.75),
-                            step_height=params.get("step_height", -0.1),
-                        ).height_field_raw
-
-                    elif subterrain_type == "pyramid_stairs_terrain":
-                        subterrain_height_field = isaacgym_terrain_utils.pyramid_stairs_terrain(
-                            new_subterrain,
-                            step_width=params.get("step_width", 0.75),
-                            step_height=params.get("step_height", -0.1),
-                        ).height_field_raw
-
-                    elif subterrain_type == "stepping_stones_terrain":
-                        subterrain_height_field = isaacgym_terrain_utils.stepping_stones_terrain(
-                            new_subterrain,
-                            stone_size=params.get("stone_size", 1.0),
-                            stone_distance=params.get("stone_distance", 0.25),
-                            max_height=params.get("max_height", 0.2),
-                            platform_size=params.get("platform_size", 0.0),
-                        ).height_field_raw
-
-                    else:
-                        gs.raise_exception(f"Unsupported subterrain type: {subterrain_type}")
-
-                    if not morph.randomize:
-                        np.random.set_state(saved_state)
-
-                    heightfield[
-                        i * subterrain_rows : (i + 1) * subterrain_rows, j * subterrain_cols : (j + 1) * subterrain_cols
-                    ] = subterrain_height_field
-
-        need_uvs = getattr(surface, "diffuse_texture", None) is not None
-        tmesh, sdf_tmesh = convert_heightfield_to_watertight_trimesh(
-            heightfield,
-            horizontal_scale=morph.horizontal_scale,
-            vertical_scale=morph.vertical_scale,
-            surface=surface,
-            uv_scale=morph.uv_scale if need_uvs else None,
         )
 
-        terrain_dir = os.path.join(get_assets_dir(), f"terrain/{morph.name}")
-        os.makedirs(terrain_dir, exist_ok=True)
+    heightfield = morph.height_field
+    if heightfield is None and (gnd_file_path is not None and gnd_file_path.exists()):
+        gs.logger.debug(f"Pre-genenerated terrain heightmap '{morph.name}' found in cache.")
+        try:
+            with open(gnd_file_path, "rb") as file:
+                heightfield = serialization.load_record(file, np.ndarray)
+        except (ValueError, MemoryError):
+            # Do not ignore error in case of corrupted cache, to make sure the user is aware of it
+            gs.raise_exception(f"Corrupted cache for terrain heightmap: {gnd_file_path}")
 
-        tmesh.export(os.path.join(terrain_dir, "tmesh.stl"))
-        sdf_tmesh.export(os.path.join(terrain_dir, "sdf_tmesh.stl"))
-        with open(os.path.join(terrain_dir, "info.pkl"), "wb") as f:
-            info = {
-                "horizontal_scale": morph.horizontal_scale,
-                "vertical_scale": morph.vertical_scale,
-                "height_field": heightfield,
-            }
-            pickle.dump(info, f)
+    if heightfield is None:
+        subterrain_rows = int(morph.subterrain_size[0] / morph.horizontal_scale + gs.EPS) + 1
+        subterrain_cols = int(morph.subterrain_size[1] / morph.horizontal_scale + gs.EPS) + 1
+        heightfield = np.full(
+            (
+                morph.n_subterrains[0] * (subterrain_rows - 1) + 1,
+                morph.n_subterrains[1] * (subterrain_cols - 1) + 1,
+            ),
+            fill_value=float("-inf"),
+            dtype=gs.np_float,
+        )
 
-    vmesh = gs.Mesh.from_trimesh(mesh=tmesh, surface=surface, metadata={})
+        for i, j in zip(*map(np.ravel, np.meshgrid(*map(range, morph.n_subterrains), indexing="ij"))):
+            subterrain_type = morph.subterrain_types[i][j]
+            params = morph.subterrain_params[subterrain_type]
+
+            new_subterrain = isaacgym_terrain_utils.SubTerrain(
+                width=subterrain_rows,
+                length=subterrain_cols,
+                vertical_scale=morph.vertical_scale,
+                horizontal_scale=morph.horizontal_scale,
+            )
+            if not morph.randomize:
+                saved_state = np.random.get_state()
+                np.random.seed(0)
+            if subterrain_type == "flat_terrain":
+                subterrain = None
+            elif subterrain_type == "fractal_terrain":
+                subterrain = fractal_terrain(
+                    new_subterrain,
+                    levels=params.get("levels", 8),
+                    scale=params.get("scale", 5.0),
+                )
+            elif subterrain_type == "random_uniform_terrain":
+                subterrain = isaacgym_terrain_utils.random_uniform_terrain(
+                    new_subterrain,
+                    min_height=params.get("min_height", -0.1),
+                    max_height=params.get("max_height", 0.1),
+                    step=params.get("step", 0.1),
+                    downsampled_scale=params.get("downsampled_scale", 0.5),
+                )
+            elif subterrain_type == "sloped_terrain":
+                subterrain = isaacgym_terrain_utils.sloped_terrain(
+                    new_subterrain,
+                    slope=params.get("slope", -0.5),
+                )
+            elif subterrain_type == "pyramid_sloped_terrain":
+                subterrain = isaacgym_terrain_utils.pyramid_sloped_terrain(
+                    new_subterrain,
+                    slope=params.get("slope", -0.1),
+                )
+            elif subterrain_type == "discrete_obstacles_terrain":
+                subterrain = isaacgym_terrain_utils.discrete_obstacles_terrain(
+                    new_subterrain,
+                    max_height=params.get("max_height", 0.05),
+                    min_size=params.get("min_size", 1.0),
+                    max_size=params.get("max_size", 5.0),
+                    num_rects=params.get("num_rects", 20),
+                )
+            elif subterrain_type == "wave_terrain":
+                subterrain = isaacgym_terrain_utils.wave_terrain(
+                    new_subterrain,
+                    num_waves=params.get("num_waves", 2.0),
+                    amplitude=params.get("amplitude", 0.1),
+                )
+            elif subterrain_type == "stairs_terrain":
+                subterrain = isaacgym_terrain_utils.stairs_terrain(
+                    new_subterrain,
+                    step_width=params.get("step_width", 0.75),
+                    step_height=params.get("step_height", -0.1),
+                )
+            elif subterrain_type == "pyramid_stairs_terrain":
+                subterrain = isaacgym_terrain_utils.pyramid_stairs_terrain(
+                    new_subterrain,
+                    step_width=params.get("step_width", 0.75),
+                    step_height=params.get("step_height", -0.1),
+                )
+            elif subterrain_type == "stepping_stones_terrain":
+                subterrain = isaacgym_terrain_utils.stepping_stones_terrain(
+                    new_subterrain,
+                    stone_size=params.get("stone_size", 1.0),
+                    stone_distance=params.get("stone_distance", 0.25),
+                    max_height=params.get("max_height", 0.2),
+                    platform_size=params.get("platform_size", 0.0),
+                )
+            else:
+                gs.raise_exception(f"Unsupported subterrain type: {subterrain_type}")
+
+            if not morph.randomize:
+                np.random.set_state(saved_state)
+
+            if subterrain is None:
+                data = np.zeros((subterrain_rows, subterrain_cols), dtype=gs.np_float)
+            else:
+                data = subterrain.height_field_raw
+
+            subterrain_heightfield = heightfield[
+                i * (subterrain_rows - 1) : (i + 1) * (subterrain_rows - 1) + 1,
+                j * (subterrain_cols - 1) : (j + 1) * (subterrain_cols - 1) + 1,
+            ]
+            subterrain_heightfield[:] = np.maximum(subterrain_heightfield, data)
+
+        if gnd_file_path is not None:
+            os.makedirs(os.path.dirname(gnd_file_path), exist_ok=True)
+            with open(gnd_file_path, "wb") as file:
+                serialization.export_record(file, heightfield, np.ndarray)
+
+    need_uvs = getattr(surface, "diffuse_texture", None) is not None
+    heightfield = heightfield.astype(gs.np_float)
+    tmesh, sdf_tmesh = convert_heightfield_to_watertight_trimesh(
+        heightfield,
+        horizontal_scale=morph.horizontal_scale,
+        vertical_scale=morph.vertical_scale,
+        surface=surface,
+        uv_scale=morph.uv_scale if need_uvs else None,
+    )
+    vmesh = None
+    if morph.visualization:
+        vmesh = gs.Mesh.from_trimesh(mesh=tmesh, surface=surface, metadata={})
     mesh = gs.Mesh.from_trimesh(
         mesh=tmesh,
         surface=gs.surfaces.Collision(),
@@ -244,11 +253,10 @@ def convert_heightfield_to_watertight_trimesh(
         triangles (np.array(int)): array of shape (num_triangles, 3). Each row represents the indices of the 3 vertices connected by this triangle.
     """
     hf = height_field_raw
-    num_rows = hf.shape[0]
-    num_cols = hf.shape[1]
+    num_rows, num_cols = hf.shape
 
-    y = np.linspace(0, (num_cols - 1) * horizontal_scale, num_cols)
     x = np.linspace(0, (num_rows - 1) * horizontal_scale, num_rows)
+    y = np.linspace(0, (num_cols - 1) * horizontal_scale, num_cols)
     yy, xx = np.meshgrid(y, x)
 
     if slope_threshold is not None:
@@ -272,10 +280,8 @@ def convert_heightfield_to_watertight_trimesh(
         yy += (move_y + move_corners * (move_y == 0)) * horizontal_scale
 
     # create triangle mesh vertices and triangles from the heightfield grid
-    vertices_top = np.zeros((num_rows * num_cols, 3), dtype=np.float32)
-    vertices_top[:, 0] = xx.flat
-    vertices_top[:, 1] = yy.flat
-    vertices_top[:, 2] = (hf * vertical_scale).flat
+    zz = hf * vertical_scale
+    vertices_top = np.stack((xx.flat, yy.flat, zz.flat), axis=-1, dtype=np.float32)
     triangles_top = -np.ones((2 * (num_rows - 1) * (num_cols - 1), 3), dtype=np.uint32)
     for i in range(num_rows - 1):
         ind0 = np.arange(0, num_cols - 1) + i * num_cols
@@ -284,10 +290,13 @@ def convert_heightfield_to_watertight_trimesh(
         ind3 = ind2 + 1
         start = 2 * i * (num_cols - 1)
         stop = start + 2 * (num_cols - 1)
+        # Triangulate along the diagonal (i+1,j)<->(i,j+1) to match the collision mesh built by func_contact_mpr_terrain
+        # in narrowphase.py. The opposite diagonal would surface up to one vertical_scale of mismatch between the
+        # rendered terrain and the contact surface.
         triangles_top[start:stop:2, 0] = ind0
-        triangles_top[start:stop:2, 1] = ind3
+        triangles_top[start:stop:2, 1] = ind2
         triangles_top[start:stop:2, 2] = ind1
-        triangles_top[start + 1 : stop : 2, 0] = ind0
+        triangles_top[start + 1 : stop : 2, 0] = ind1
         triangles_top[start + 1 : stop : 2, 1] = ind2
         triangles_top[start + 1 : stop : 2, 2] = ind3
 
@@ -303,11 +312,21 @@ def convert_heightfield_to_watertight_trimesh(
         else:
             visual = None
 
-        vmesh_single = trimesh.Trimesh(vertices_top, triangles_top, visual=visual, process=False)
+        # The normals are computed here and handed over, the way trimesh computes them, because trimesh would
+        # otherwise keep every intermediate of their computation cached on the surface, several times its size.
+        triangles = vertices_top.astype(np.float64)[triangles_top]
+        faces_normal_valid, is_face_valid = trimesh.triangles.normals(triangles)
+        faces_normal = np.zeros((len(triangles_top), 3))
+        faces_normal[is_face_valid] = faces_normal_valid
+        verts_normal = trimesh.geometry.weighted_vertex_normals(
+            len(vertices_top), triangles_top, faces_normal, trimesh.triangles.angles(triangles)
+        )
+        vmesh_single = trimesh.Trimesh(
+            vertices_top, triangles_top, vertex_normals=verts_normal, visual=visual, process=False
+        )
 
     # bottom plane
     z_min = np.min(vertices_top[:, 2]) - 1.0
-
     vertices_bottom = np.zeros((num_rows * num_cols, 3), dtype=np.float32)
     vertices_bottom[:, 0] = xx.flat
     vertices_bottom[:, 1] = yy.flat
@@ -384,14 +403,12 @@ def convert_heightfield_to_watertight_trimesh(
 
     sdf_mesh = trimesh.Trimesh(vertices, triangles, process=False, visual=visual)
 
-    # This is the mesh used for non-sdf purposes.
-    # It's losslessly simplified from the full mesh, to save memory cost for storing verts and faces.
-    v_simp, f_simp = fast_simplification.simplify(
-        sdf_mesh.vertices,
-        sdf_mesh.faces,
-        target_count=0,
-        lossless=True,
-    )
+    # This is the mesh used for non-sdf purposes. A single-sided surface uses the top face alone. A double-sided surface
+    # uses the full mesh, losslessly simplified to save memory cost for storing verts and faces.
+    if not surface.double_sided:
+        return vmesh_single, sdf_mesh
+
+    v_simp, f_simp = fast_simplification.simplify(sdf_mesh.vertices, sdf_mesh.faces, target_count=0, lossless=True)
 
     if uvs is not None:
         idx_map = np.empty(len(v_simp), dtype=np.int64)
@@ -400,17 +417,10 @@ def convert_heightfield_to_watertight_trimesh(
             idx_map[i] = np.argmin(dists)
 
         uv_simp = uvs[idx_map]
+        visual = trimesh.visual.TextureVisuals(uv=uv_simp)
+    vmesh_full = trimesh.Trimesh(v_simp, f_simp, visual=visual)
 
-        vmesh_full = trimesh.Trimesh(
-            v_simp,
-            f_simp,
-            visual=trimesh.visual.TextureVisuals(uv=uv_simp),
-        )
-    else:
-        vmesh_full = trimesh.Trimesh(v_simp, f_simp)
-
-    vmesh_out = vmesh_single if not surface.double_sided else vmesh_full
-    return vmesh_out, sdf_mesh
+    return vmesh_full, sdf_mesh
 
 
 def mesh_to_heightfield(
@@ -449,13 +459,11 @@ def mesh_to_heightfield(
     if np.isscalar(spacing):
         spacing = (spacing, spacing)
 
-    mesh = trimesh.load(path, force="mesh")
+    mesh = load_trimesh(path, force="mesh")
 
     # -------------------------------- axis handling ---------------------------
     if up_axis.lower() == "y":
-        # rotate so Z becomes up (‑90° around X)
-        T = trimesh.transformations.rotation_matrix(np.deg2rad(-90), [1, 0, 0])
-        mesh.apply_transform(T)
+        mesh.apply_transform(Y_UP_TRANSFORM.T)
 
     (minx, miny, _), (maxx, maxy, maxz) = mesh.bounds
 
