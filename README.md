@@ -42,6 +42,7 @@ Genesis World occupies the four layers inside the dashed box. Above sits whateve
 - [Genesis World](https://genesis-world.readthedocs.io/en/latest/)
 - [Quadrants](https://genesis-embodied-ai.github.io/quadrants/index.html)
 - [Nyx](https://genesis-embodied-ai.github.io/genesis-nyx/latest/)
+- [四脚ロボットのモデルと歩行学習（日本語）](docs/ja/quadruped/README.md)
 
 ## Catalogue
 
@@ -175,7 +176,7 @@ We welcome community discussions and questions on GitHub [Discussions](https://g
 
 ## License and Acknowledgments
 
-The Genesis source code is licensed under Apache 2.0.
+The Genesis source code is licensed under Apache 2.0. Third-party quadruped model assets retain their upstream licenses; see [Third-party quadruped assets](THIRD_PARTY_QUADRUPED_ASSETS.md).
 
 Genesis's development has been made possible thanks to these open-source projects:
 

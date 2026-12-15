@@ -1,6 +1,8 @@
 include README.md
 include LICENSE
+include THIRD_PARTY_QUADRUPED_ASSETS.md
 recursive-include genesis/assets *
 include genesis/ext/pyrender/LICENSE
 recursive-include genesis/ext/pyrender/fonts *
 recursive-include genesis/ext/pyrender/shaders *
+recursive-include docs/ja/quadruped *.md
