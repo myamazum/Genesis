@@ -13,7 +13,28 @@ def gs_rand(lower, upper, batch_shape):
 
 
 class Go2Env:
-    def __init__(self, num_envs, env_cfg, obs_cfg, reward_cfg, command_cfg, show_viewer=False):
+    FOOT_NAMES = ("FR_foot", "FL_foot", "RR_foot", "RL_foot")
+
+    def __init__(
+        self,
+        num_envs,
+        env_cfg,
+        obs_cfg,
+        reward_cfg,
+        command_cfg,
+        show_viewer=False,
+        *,
+        physics_steps_per_control=None,
+        preserve_foot_links=False,
+    ):
+        if physics_steps_per_control is not None and (
+            isinstance(physics_steps_per_control, bool)
+            or not isinstance(physics_steps_per_control, int)
+            or physics_steps_per_control < 1
+        ):
+            raise ValueError("physics_steps_per_control must be a positive integer")
+        self.physics_steps_per_control = physics_steps_per_control or 1
+        self.load_recorder = None
         self.num_envs: int = num_envs
         self.num_actions = env_cfg["num_actions"]
         self.cfg = env_cfg
@@ -34,8 +55,8 @@ class Go2Env:
 
         self.scene = gs.Scene(
             sim_options=gs.options.SimOptions(
-                dt=self.dt,
-                substeps=2,
+                dt=self.dt / self.physics_steps_per_control,
+                substeps=2 if physics_steps_per_control is None else 1,
             ),
             rigid_options=gs.options.RigidOptions(
                 enable_self_collision=False,
@@ -68,6 +89,7 @@ class Go2Env:
                 file="urdf/go2/urdf/go2.urdf",
                 pos=self.env_cfg["base_init_pos"],
                 quat=self.env_cfg["base_init_quat"],
+                links_to_keep=self.FOOT_NAMES if preserve_foot_links else (),
             ),
         )
 
@@ -93,7 +115,7 @@ class Go2Env:
         self.init_base_quat = torch.tensor(self.env_cfg["base_init_quat"], dtype=gs.tc_float, device=gs.device)
         self.inv_base_init_quat = inv_quat(self.init_base_quat)
         self.init_dof_pos = torch.tensor(
-            [self.env_cfg["default_joint_angles"][joint.name] for joint in self.robot.joints[1:]],
+            [self.env_cfg["default_joint_angles"][joint.name] for joint in self.robot.joints[1:] if joint.n_dofs],
             dtype=gs.tc_float,
             device=gs.device,
         )
@@ -157,7 +179,11 @@ class Go2Env:
         exec_actions = self.last_actions if self.simulate_action_latency else self.actions
         target_dof_pos = exec_actions * self.env_cfg["action_scale"] + self.default_dof_pos
         self.robot.control_dofs_position(target_dof_pos[:, self.actions_dof_idx], slice(6, 18))
-        self.scene.step()
+        for _ in range(self.physics_steps_per_control):
+            before = self.load_recorder.before_step() if self.load_recorder is not None else None
+            self.scene.step()
+            if self.load_recorder is not None:
+                self.load_recorder.after_step(before)
 
         # update buffers
         self.episode_length_buf += 1
